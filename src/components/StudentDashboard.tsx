@@ -1,0 +1,875 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  Award,
+  BookOpen,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  ClipboardCheck,
+  FileText,
+  GraduationCap,
+  Lock,
+  PlayCircle,
+  Unlock,
+} from 'lucide-react';
+import { apiRequest } from '../lib/api';
+import { useLanguage } from '../lib/i18n';
+import type { AuthUser, CertificateRecord, Course, CourseModule, CourseQuiz } from '../types';
+import { CertificateRenderer } from './CertificateRenderer';
+import { CommunityForum } from './CommunityForum';
+import { ProtectedVideoPlayer } from './ProtectedVideoPlayer';
+import { QuizEngine } from './QuizEngine';
+
+interface StudentDashboardProps {
+  user: AuthUser;
+  activeTab: 'courses' | 'certifications' | 'forum';
+  onOpenCertifications?: () => void;
+}
+
+type ClassroomStage =
+  | { kind: 'lesson'; moduleId: string }
+  | { kind: 'quiz'; quizId: string };
+
+type SyllabusStep =
+  | { kind: 'lesson'; id: string; label: string; locked: boolean; module: CourseModule }
+  | { kind: 'quiz'; id: string; label: string; locked: boolean; quiz: CourseQuiz; parentModule: CourseModule | null };
+
+export const StudentDashboard: React.FC<StudentDashboardProps> = ({
+  user,
+  activeTab,
+  onOpenCertifications,
+}) => {
+  const { t, translateTrack } = useLanguage();
+  const [courses, setCourses] = useState<Course[]>([]);
+  const [certificates, setCertificates] = useState<CertificateRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  const [enteredCourseId, setEnteredCourseId] = useState<string | null>(null);
+  const [stage, setStage] = useState<ClassroomStage | null>(null);
+  const [mobilePane, setMobilePane] = useState<'stage' | 'syllabus'>('stage');
+  const [lessonTab, setLessonTab] = useState<'overview' | 'materials'>('overview');
+
+  const [mediaTicket, setMediaTicket] = useState<{
+    mode: 'drive-api-stream' | 'drive-embed-fallback' | 'interactive-clinical-stream';
+    streamUrl?: string;
+    previewUrl?: string;
+  } | null>(null);
+  const [materialTicket, setMaterialTicket] = useState<{
+    mode: string;
+    streamUrl?: string;
+    previewUrl?: string;
+  } | null>(null);
+  const [loadingMedia, setLoadingMedia] = useState(false);
+
+  const loadDashboard = async () => {
+    try {
+      const res = await apiRequest<{ courses: Course[]; certificates: CertificateRecord[] }>('/api/student/dashboard');
+      setCourses(res.courses);
+      setCertificates(res.certificates);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadDashboard();
+  }, []);
+
+  const enteredCourse = useMemo(
+    () => courses.find((c) => c.id === enteredCourseId) || null,
+    [courses, enteredCourseId]
+  );
+
+  // Build ordered syllabus sequence: Module -> Module Quizzes -> Final Certification Exam
+  const syllabusSteps = useMemo<SyllabusStep[]>(() => {
+    if (!enteredCourse) return [];
+    const steps: SyllabusStep[] = [];
+    for (const mod of enteredCourse.modules) {
+      steps.push({
+        kind: 'lesson',
+        id: mod.id,
+        label: `${mod.orderIndex}. ${mod.title}`,
+        locked: Boolean(mod.locked),
+        module: mod,
+      });
+      const modQuizzes = enteredCourse.quizzes.filter((q) => !q.isFinalExam && q.moduleId === mod.id);
+      for (const q of modQuizzes) {
+        steps.push({
+          kind: 'quiz',
+          id: q.id,
+          label: q.title,
+          locked: Boolean(q.locked),
+          quiz: q,
+          parentModule: mod,
+        });
+      }
+    }
+    const capstoneQuizzes = enteredCourse.quizzes.filter((q) => q.isFinalExam || !q.moduleId);
+    for (const q of capstoneQuizzes) {
+      steps.push({
+        kind: 'quiz',
+        id: q.id,
+        label: q.title,
+        locked: Boolean(q.locked),
+        quiz: q,
+        parentModule: null,
+      });
+    }
+    return steps;
+  }, [enteredCourse]);
+
+  const openModuleLesson = async (mod: CourseModule) => {
+    setStage({ kind: 'lesson', moduleId: mod.id });
+    setMobilePane('stage');
+    setLessonTab('overview');
+    setMediaTicket(null);
+    setMaterialTicket(null);
+    if (mod.locked) return;
+
+    setLoadingMedia(true);
+    try {
+      const ticket = await apiRequest(`/api/drive/ticket/${mod.id}/video`);
+      setMediaTicket(ticket);
+
+      if (mod.hasMaterial) {
+        const mTicket = await apiRequest(`/api/drive/ticket/${mod.id}/material`);
+        setMaterialTicket(mTicket);
+      }
+    } finally {
+      setLoadingMedia(false);
+    }
+  };
+
+  const openQuizStage = (quiz: CourseQuiz) => {
+    setStage({ kind: 'quiz', quizId: quiz.id });
+    setMobilePane('stage');
+  };
+
+  const enterCourse = async (course: Course) => {
+    setEnteredCourseId(course.id);
+    setMobilePane('stage');
+    const firstPreferred =
+      course.modules.find((m) => !m.locked && !m.completed) ||
+      course.modules.find((m) => !m.locked) ||
+      course.modules[0] ||
+      null;
+
+    if (firstPreferred) {
+      await openModuleLesson(firstPreferred);
+    } else if (course.quizzes.length > 0) {
+      openQuizStage(course.quizzes[0]);
+    } else {
+      setStage(null);
+    }
+  };
+
+  const handleMarkComplete = async (modId: string) => {
+    await apiRequest(`/api/student/modules/${modId}/complete`, { method: 'POST' });
+    await loadDashboard();
+  };
+
+  const activeModule = useMemo(() => {
+    if (!enteredCourse || stage?.kind !== 'lesson') return null;
+    return enteredCourse.modules.find((m) => m.id === stage.moduleId) || null;
+  }, [enteredCourse, stage]);
+
+  const activeQuiz = useMemo(() => {
+    if (!enteredCourse || stage?.kind !== 'quiz') return null;
+    return enteredCourse.quizzes.find((q) => q.id === stage.quizId) || null;
+  }, [enteredCourse, stage]);
+
+  const activeStepIndex = useMemo(() => {
+    if (!stage) return -1;
+    return syllabusSteps.findIndex((s) => s.kind === stage.kind && s.id === (stage.kind === 'lesson' ? stage.moduleId : stage.quizId));
+  }, [syllabusSteps, stage]);
+
+  const prevStep = activeStepIndex > 0 ? syllabusSteps[activeStepIndex - 1] : null;
+  const nextStep = activeStepIndex >= 0 && activeStepIndex < syllabusSteps.length - 1 ? syllabusSteps[activeStepIndex + 1] : null;
+
+  const goToStep = (step: SyllabusStep) => {
+    if (step.kind === 'lesson') {
+      openModuleLesson(step.module);
+    } else {
+      openQuizStage(step.quiz);
+    }
+  };
+
+  const totalUnlocked = courses.reduce((sum, c) => sum + (c.unlockedModules || 0), 0);
+  const totalCompleted = courses.reduce((sum, c) => sum + (c.completedModules || 0), 0);
+  const earnedCredits = certificates.reduce((sum, cert) => sum + cert.ceCredits, 0);
+
+  if (loading) {
+    return <div className="py-16 text-center text-sm text-slate-500">{t.loadingWorkspace}</div>;
+  }
+
+  return (
+    <div className="space-y-6">
+      {activeTab === 'courses' && !enteredCourse && (
+        <>
+          {/* Progress Overview Strip */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+            <div className="rounded-xl border nuera-glass p-4 sm:p-5">
+              <p className="text-xs text-slate-500 dark:text-slate-400">{t.unlockedModules}</p>
+              <p className="mt-1.5 font-mono-num text-2xl font-bold text-slate-900 dark:text-white">{totalUnlocked}</p>
+            </div>
+            <div className="rounded-xl border nuera-glass p-4 sm:p-5">
+              <p className="text-xs text-slate-500 dark:text-slate-400">{t.completedModules}</p>
+              <p className="mt-1.5 font-mono-num text-2xl font-bold text-teal-700 dark:text-teal-400">
+                {totalCompleted}
+              </p>
+            </div>
+            <div className="rounded-xl border nuera-glass p-4 sm:p-5">
+              <p className="text-xs text-slate-500 dark:text-slate-400">{t.earnedCeCredits}</p>
+              <p className="mt-1.5 font-mono-num text-2xl font-bold text-slate-900 dark:text-white">
+                {earnedCredits.toFixed(1)}
+              </p>
+            </div>
+            <div className="rounded-xl border nuera-glass p-4 sm:p-5">
+              <p className="text-xs text-slate-500 dark:text-slate-400">{t.activeCertifications}</p>
+              <p className="mt-1.5 font-mono-num text-2xl font-bold text-indigo-700 dark:text-indigo-400">
+                {certificates.length}
+              </p>
+            </div>
+          </div>
+
+          {/* Courses Catalog Header */}
+          <div className="flex flex-wrap items-end justify-between gap-2 pt-1">
+            <div>
+              <h2 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-white">{t.enrolledCurriculum}</h2>
+              <p className="text-sm text-slate-600 dark:text-slate-300 mt-0.5">{t.enrolledCurriculumDesc}</p>
+            </div>
+          </div>
+
+          {/* Course Selection Catalog */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+            {courses.map((c) => {
+              const pct = c.totalModules ? Math.round(((c.completedModules || 0) / c.totalModules) * 100) : 0;
+              const passedQuizzes = c.quizzes.filter((q) => q.passed).length;
+              const hasStarted = (c.completedModules || 0) > 0 || passedQuizzes > 0;
+
+              return (
+                <div
+                  key={c.id}
+                  className="rounded-2xl border nuera-glass overflow-hidden flex flex-col min-w-0 transition hover:border-teal-500/60"
+                >
+                  <div className="h-44 w-full bg-slate-100 dark:bg-slate-800 relative">
+                    <img
+                      src={c.coverImage}
+                      alt={c.title}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
+                    <div className="absolute inset-0 bg-gradient-to-t from-slate-950/80 via-slate-950/20 to-transparent" />
+                    <div className="absolute bottom-3 inset-x-4 flex items-center justify-between gap-2 text-xs text-white font-medium">
+                      <span className="truncate">{translateTrack(c.track)}</span>
+                      <span className="font-mono-num shrink-0">
+                        {c.ceCredits} {t.ceCreditsUnit}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="p-4 sm:p-5 flex-1 flex flex-col justify-between space-y-4">
+                    <div className="space-y-1.5">
+                      <h3 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white">{c.title}</h3>
+                      <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 line-clamp-2 leading-relaxed">
+                        {c.description}
+                      </p>
+                    </div>
+
+                    <div className="space-y-3 pt-3 border-t border-slate-200/70 dark:border-slate-800/70">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400">
+                        <span>
+                          <span className="font-mono-num">
+                            {c.unlockedModules}/{c.totalModules}
+                          </span>{' '}
+                          {t.modulesUnlockedSuffix} · <span className="font-mono-num">{c.quizzes.length}</span>{' '}
+                          {t.assessmentsSuffix}
+                        </span>
+                        <span className="font-mono-num font-semibold text-slate-900 dark:text-white shrink-0">
+                          {pct}
+                          {t.completeSuffix}
+                        </span>
+                      </div>
+
+                      <div className="h-1.5 w-full rounded-full bg-slate-200/80 dark:bg-slate-800 overflow-hidden">
+                        <div className="h-full bg-teal-600 transition-all" style={{ width: `${pct}%` }} />
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => enterCourse(c)}
+                        className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#081C54] dark:bg-teal-600 px-4 py-2.5 min-h-[44px] text-xs font-semibold text-white hover:opacity-95 transition cursor-pointer"
+                      >
+                        <BookOpen className="w-4 h-4 shrink-0" />
+                        <span>{hasStarted ? t.continueCourse : t.enterCourseClassroom}</span>
+                        <ArrowRight className="w-3.5 h-3.5 shrink-0 rtl:rotate-180" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </>
+      )}
+
+      {activeTab === 'courses' && enteredCourse && (
+        <div className="space-y-5">
+          {/* Focused Classroom Header Bar */}
+          <div className="rounded-2xl border nuera-glass p-4 sm:p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
+            <div className="flex items-start gap-3 min-w-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setEnteredCourseId(null);
+                  setStage(null);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border nuera-glass-subtle px-3 py-2 min-h-[40px] text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-white/80 dark:hover:bg-slate-800/80 shrink-0 cursor-pointer"
+              >
+                <ArrowLeft className="w-3.5 h-3.5 shrink-0 rtl:rotate-180" />
+                <span>{t.allCourses}</span>
+              </button>
+
+              <div className="min-w-0">
+                <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                  {translateTrack(enteredCourse.track)} ·{' '}
+                  <span className="font-mono-num">
+                    {enteredCourse.ceCredits} {t.ceCreditsUnit}
+                  </span>
+                </p>
+                <h2 className="text-base sm:text-xl font-bold text-slate-900 dark:text-white truncate">
+                  {enteredCourse.title}
+                </h2>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 shrink-0">
+              <div className="min-w-[140px] flex-1 sm:flex-initial space-y-1">
+                <div className="flex items-center justify-between gap-3 text-xs text-slate-600 dark:text-slate-400">
+                  <span>
+                    <span className="font-mono-num">
+                      {enteredCourse.completedModules}/{enteredCourse.totalModules}
+                    </span>{' '}
+                    {t.lessonsSuffix}
+                  </span>
+                  <span className="font-mono-num font-bold text-slate-900 dark:text-white">
+                    {enteredCourse.totalModules
+                      ? Math.round(((enteredCourse.completedModules || 0) / enteredCourse.totalModules) * 100)
+                      : 0}
+                    %
+                  </span>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-slate-200/80 dark:bg-slate-800 overflow-hidden">
+                  <div
+                    className="h-full bg-teal-600 transition-all"
+                    style={{
+                      width: `${
+                        enteredCourse.totalModules
+                          ? Math.round(((enteredCourse.completedModules || 0) / enteredCourse.totalModules) * 100)
+                          : 0
+                      }%`,
+                    }}
+                  />
+                </div>
+              </div>
+
+              {courses.length > 1 && (
+                <select
+                  aria-label={t.switchCourseAria}
+                  value={enteredCourse.id}
+                  onChange={(e) => {
+                    const next = courses.find((c) => c.id === e.target.value);
+                    if (next) enterCourse(next);
+                  }}
+                  className="w-full sm:w-auto sm:max-w-[220px] rounded-lg border nuera-glass-subtle px-3 py-2 min-h-[40px] text-xs font-semibold text-slate-800 dark:text-slate-100 cursor-pointer"
+                >
+                  {courses.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.title}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+          </div>
+
+          {/* Mobile Classroom View Switcher */}
+          <div className="lg:hidden grid grid-cols-2 gap-1 p-1 rounded-xl border nuera-glass-subtle">
+            <button
+              type="button"
+              onClick={() => setMobilePane('stage')}
+              className={`py-2.5 min-h-[42px] px-3 text-xs font-semibold rounded-lg transition cursor-pointer ${
+                mobilePane === 'stage'
+                  ? 'bg-white/95 dark:bg-slate-900/95 text-slate-900 dark:text-white shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              {stage?.kind === 'quiz' ? t.activeAssessment : t.activeLecture}
+            </button>
+            <button
+              type="button"
+              onClick={() => setMobilePane('syllabus')}
+              className={`py-2.5 min-h-[42px] px-3 text-xs font-semibold rounded-lg transition cursor-pointer ${
+                mobilePane === 'syllabus'
+                  ? 'bg-white/95 dark:bg-slate-900/95 text-slate-900 dark:text-white shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              {t.courseSyllabus} ({enteredCourse.modules.length})
+            </button>
+          </div>
+
+          {/* 2-Column Structured Classroom Workspace */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            {/* Left Syllabus Sidebar */}
+            <aside className={`lg:col-span-4 min-w-0 ${mobilePane === 'syllabus' ? 'block' : 'hidden lg:block'}`}>
+              <div className="rounded-2xl border nuera-glass overflow-hidden">
+                <div className="px-4 sm:px-5 py-4 border-b border-slate-200/70 dark:border-slate-800/70">
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">{t.courseSyllabus}</h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">{t.courseSyllabusDesc}</p>
+                </div>
+
+                {/* Ordered Modules & Their Nested Module Quizzes */}
+                <div className="divide-y divide-slate-200/70 dark:divide-slate-800/70">
+                  {enteredCourse.modules.map((mod) => {
+                    const isActiveLesson = stage?.kind === 'lesson' && stage.moduleId === mod.id;
+                    const modQuizzes = enteredCourse.quizzes.filter((q) => !q.isFinalExam && q.moduleId === mod.id);
+
+                    return (
+                      <div key={mod.id}>
+                        <button
+                          type="button"
+                          onClick={() => openModuleLesson(mod)}
+                          className={`w-full text-start px-4 sm:px-5 py-3.5 flex items-center justify-between gap-3 transition min-h-[56px] cursor-pointer ${
+                            isActiveLesson
+                              ? 'bg-teal-500/14 dark:bg-teal-500/18'
+                              : mod.locked
+                                ? 'opacity-65 bg-slate-100/35 dark:bg-slate-950/25 hover:bg-slate-100/60 dark:hover:bg-slate-900/40'
+                                : 'hover:bg-white/60 dark:hover:bg-slate-800/50'
+                          }`}
+                        >
+                          <div className="flex items-start gap-2.5 min-w-0">
+                            <span className="mt-0.5 shrink-0">
+                              {mod.locked ? (
+                                <Lock className="w-4 h-4 text-slate-400" />
+                              ) : mod.completed ? (
+                                <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                              ) : (
+                                <PlayCircle
+                                  className={`w-4 h-4 ${
+                                    isActiveLesson ? 'text-teal-700 dark:text-teal-300' : 'text-teal-600'
+                                  }`}
+                                />
+                              )}
+                            </span>
+                            <div className="min-w-0 space-y-0.5">
+                              <p className="text-sm font-semibold text-slate-900 dark:text-white leading-snug break-words">
+                                {mod.orderIndex}. {mod.title}
+                              </p>
+                              <p className="text-xs text-slate-500 dark:text-slate-400">
+                                <span className="font-mono-num">
+                                  {mod.durationMinutes} {t.minUnit}
+                                </span>{' '}
+                                · {mod.locked ? t.lockedByAdmin : mod.completed ? t.completedStatus : t.lectureReady}
+                              </p>
+                            </div>
+                          </div>
+                          <ChevronRight className="w-4 h-4 text-slate-400 shrink-0 rtl:rotate-180" />
+                        </button>
+
+                        {/* Nested Quizzes Belonging Strictly to This Module */}
+                        {modQuizzes.map((q) => {
+                          const isActiveQuiz = stage?.kind === 'quiz' && stage.quizId === q.id;
+                          return (
+                            <button
+                              key={q.id}
+                              type="button"
+                              onClick={() => openQuizStage(q)}
+                              className={`w-full text-start ps-9 pe-4 sm:pe-5 py-2.5 flex items-center justify-between gap-3 border-t border-slate-200/50 dark:border-slate-800/50 transition min-h-[46px] cursor-pointer ${
+                                isActiveQuiz
+                                  ? 'bg-indigo-500/12 dark:bg-indigo-500/18'
+                                  : q.locked
+                                    ? 'opacity-65 hover:bg-slate-100/50 dark:hover:bg-slate-900/40'
+                                    : 'hover:bg-white/50 dark:hover:bg-slate-800/40'
+                              }`}
+                            >
+                              <div className="flex items-start gap-2 min-w-0">
+                                <ClipboardCheck
+                                  className={`w-3.5 h-3.5 mt-0.5 shrink-0 ${
+                                    q.passed
+                                      ? 'text-emerald-600 dark:text-emerald-400'
+                                      : q.locked
+                                        ? 'text-slate-400'
+                                        : 'text-indigo-600 dark:text-indigo-400'
+                                  }`}
+                                />
+                                <div className="min-w-0">
+                                  <p className="text-xs font-semibold text-slate-800 dark:text-slate-200 truncate">
+                                    {q.title}
+                                  </p>
+                                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                                    {t.moduleQuiz} ·{' '}
+                                    {q.locked
+                                      ? t.lockedStatus
+                                      : q.passed
+                                        ? `${t.passedStatus} (${q.bestScore}%)`
+                                        : q.bestScore !== null && q.bestScore !== undefined
+                                          ? `${t.bestPrefix} ${q.bestScore}% · ${t.passThresholdPrefix} ${q.passingScore}%`
+                                          : `${q.questionCount ?? q.questions.length} ${t.qsShort} · ${t.passThresholdPrefix} ${q.passingScore}%`}
+                                  </p>
+                                </div>
+                              </div>
+                              {q.locked ? (
+                                <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                              ) : (
+                                <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0 rtl:rotate-180" />
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Dedicated Capstone / Final Certification Assessment Section */}
+                {enteredCourse.quizzes.some((q) => q.isFinalExam || !q.moduleId) && (
+                  <div className="border-t border-slate-200/80 dark:border-slate-800/80 bg-white/35 dark:bg-slate-950/35">
+                    <div className="px-4 sm:px-5 py-3 border-b border-slate-200/60 dark:border-slate-800/60">
+                      <p className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                        <GraduationCap className="w-4 h-4 text-teal-600 dark:text-teal-400 shrink-0" />
+                        <span>{t.finalCertAssessment}</span>
+                      </p>
+                    </div>
+                    <div className="divide-y divide-slate-200/60 dark:divide-slate-800/60">
+                      {enteredCourse.quizzes
+                        .filter((q) => q.isFinalExam || !q.moduleId)
+                        .map((q) => {
+                          const isActiveQuiz = stage?.kind === 'quiz' && stage.quizId === q.id;
+                          return (
+                            <button
+                              key={q.id}
+                              type="button"
+                              onClick={() => openQuizStage(q)}
+                              className={`w-full text-start px-4 sm:px-5 py-3.5 flex items-center justify-between gap-3 transition min-h-[54px] cursor-pointer ${
+                                isActiveQuiz
+                                  ? 'bg-teal-500/14 dark:bg-teal-500/20'
+                                  : q.locked
+                                    ? 'opacity-70 hover:bg-slate-100/50 dark:hover:bg-slate-900/40'
+                                    : 'hover:bg-white/60 dark:hover:bg-slate-800/50'
+                              }`}
+                            >
+                              <div className="min-w-0 space-y-0.5">
+                                <p className="text-sm font-bold text-slate-900 dark:text-white break-words">
+                                  {q.title}
+                                </p>
+                                <p className="text-xs text-slate-500 dark:text-slate-400">
+                                  {q.locked
+                                    ? t.unlocksAllModules
+                                    : q.passed
+                                      ? `${t.passedStatus} (${q.bestScore}%) · ${t.certificateIssued}`
+                                      : `${q.questionCount ?? q.questions.length} ${t.questionsWord} · ${t.passThresholdPrefix} ${q.passingScore}%`}
+                                </p>
+                              </div>
+                              {q.locked ? (
+                                <Lock className="w-4 h-4 text-slate-400 shrink-0" />
+                              ) : q.passed ? (
+                                <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                              ) : (
+                                <ChevronRight className="w-4 h-4 text-teal-600 shrink-0 rtl:rotate-180" />
+                              )}
+                            </button>
+                          );
+                        })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </aside>
+
+            {/* Right Focused Learning Stage */}
+            <div className={`lg:col-span-8 min-w-0 space-y-5 ${mobilePane === 'stage' ? 'block' : 'hidden lg:block'}`}>
+              {stage?.kind === 'lesson' && activeModule ? (
+                activeModule.locked ? (
+                  <div className="rounded-2xl border nuera-glass p-6 sm:p-10 text-center space-y-3">
+                    <Lock className="w-10 h-10 text-slate-400 mx-auto" />
+                    <h3 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white">
+                      {t.moduleLockedTitle(activeModule.orderIndex, activeModule.title)}
+                    </h3>
+                    <p className="text-sm text-slate-600 dark:text-slate-300 max-w-md mx-auto">{t.moduleLockedDesc}</p>
+                  </div>
+                ) : (
+                  <div className="rounded-2xl border nuera-glass p-4 sm:p-6 space-y-5">
+                    {/* Lesson Top Bar */}
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-teal-700 dark:text-teal-400">
+                          {t.moduleProgressLabel(activeModule.orderIndex, enteredCourse.modules.length)} ·{' '}
+                          <span className="font-mono-num">
+                            {activeModule.durationMinutes} {t.minUnit}
+                          </span>
+                        </p>
+                        <h3 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white mt-0.5 break-words">
+                          {activeModule.title}
+                        </h3>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+                        {!activeModule.completed ? (
+                          <button
+                            type="button"
+                            onClick={() => handleMarkComplete(activeModule.id)}
+                            className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#081C54] dark:bg-teal-600 px-3.5 py-2 min-h-[42px] text-xs font-semibold text-white hover:opacity-95 cursor-pointer shrink-0"
+                          >
+                            <CheckCircle2 className="w-4 h-4 shrink-0" />
+                            <span>{t.markLessonComplete}</span>
+                          </button>
+                        ) : (
+                          <span className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-400 shrink-0 px-1 py-1.5">
+                            <CheckCircle2 className="w-4 h-4 shrink-0" />
+                            <span>{t.lessonCompleted}</span>
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Protected Video Stage */}
+                    {loadingMedia ? (
+                      <div className="aspect-video w-full rounded-xl bg-slate-950/90 border border-slate-800 flex items-center justify-center text-xs text-slate-300 px-4 text-center">
+                        {t.preparingStream}
+                      </div>
+                    ) : mediaTicket ? (
+                      <ProtectedVideoPlayer
+                        moduleId={activeModule.id}
+                        moduleTitle={activeModule.title}
+                        courseTitle={enteredCourse.title}
+                        evidenceNotes={activeModule.evidenceNotes}
+                        studentFullName={user.fullName}
+                        studentUsername={user.username}
+                        mode={mediaTicket.mode}
+                        streamUrl={mediaTicket.streamUrl}
+                        previewUrl={mediaTicket.previewUrl}
+                      />
+                    ) : null}
+
+                    {/* Structured Lesson Sub-Navigation */}
+                    <div className="pt-2 border-t border-slate-200/70 dark:border-slate-800/70 space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-lg border nuera-glass-subtle">
+                          <button
+                            type="button"
+                            onClick={() => setLessonTab('overview')}
+                            className={`px-3 py-1.5 min-h-[36px] text-xs font-semibold rounded-md transition cursor-pointer ${
+                              lessonTab === 'overview'
+                                ? 'bg-white/95 dark:bg-slate-900/95 text-slate-900 dark:text-white shadow-sm'
+                                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                            }`}
+                          >
+                            {t.clinicalOverviewCitations}
+                          </button>
+                          {activeModule.hasMaterial && materialTicket && (
+                            <button
+                              type="button"
+                              onClick={() => setLessonTab('materials')}
+                              className={`inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] text-xs font-semibold rounded-md transition cursor-pointer ${
+                                lessonTab === 'materials'
+                                  ? 'bg-white/95 dark:bg-slate-900/95 text-slate-900 dark:text-white shadow-sm'
+                                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                              }`}
+                            >
+                              <FileText className="w-3.5 h-3.5 shrink-0" />
+                              <span>{t.referenceMaterial}</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {lessonTab === 'overview' && (
+                        <div className="space-y-4">
+                          <p className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
+                            {activeModule.summary}
+                          </p>
+
+                          {activeModule.evidenceNotes && (
+                            <div className="pt-3 border-t border-slate-200/60 dark:border-slate-800/60 space-y-1">
+                              <p className="text-xs font-bold text-slate-900 dark:text-white">
+                                {t.evidenceCitationsTitle}
+                              </p>
+                              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                                {activeModule.evidenceNotes}
+                              </p>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {lessonTab === 'materials' && activeModule.hasMaterial && materialTicket && (
+                        <div className="space-y-2.5">
+                          <p className="text-xs font-semibold text-slate-700 dark:text-slate-300 truncate">
+                            {activeModule.driveMaterialName || t.clinicalRefDoc}
+                          </p>
+                          <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden h-[320px] sm:h-[460px] bg-slate-100 dark:bg-slate-950 relative">
+                            <iframe
+                              src={
+                                materialTicket.mode === 'drive-api-stream'
+                                  ? materialTicket.streamUrl
+                                  : materialTicket.previewUrl
+                              }
+                              title={activeModule.driveMaterialName || t.courseMaterialTitle}
+                              className="w-full h-full border-0"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Guided Progression Footer */}
+                    <div className="pt-4 border-t border-slate-200/70 dark:border-slate-800/70 flex flex-col-reverse sm:flex-row sm:items-center justify-between gap-2.5">
+                      <button
+                        type="button"
+                        disabled={!prevStep}
+                        onClick={() => prevStep && goToStep(prevStep)}
+                        className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 rounded-lg border nuera-glass-subtle px-3 py-2 min-h-[42px] text-xs font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                      >
+                        <ChevronLeft className="w-3.5 h-3.5 shrink-0 rtl:rotate-180" />
+                        <span>{t.previousBtn}</span>
+                      </button>
+
+                      {nextStep && (
+                        <button
+                          type="button"
+                          onClick={() => goToStep(nextStep)}
+                          className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-lg bg-[#081C54] dark:bg-teal-600 px-4 py-2 min-h-[42px] text-xs font-semibold text-white hover:opacity-95 transition cursor-pointer"
+                        >
+                          <span className="truncate max-w-[240px] sm:max-w-[320px]">
+                            {t.nextPrefix} {nextStep.kind === 'quiz' ? `${t.takePrefix} ${nextStep.label}` : nextStep.label}
+                          </span>
+                          <ChevronRight className="w-3.5 h-3.5 shrink-0 rtl:rotate-180" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )
+              ) : stage?.kind === 'quiz' && activeQuiz ? (
+                <div className="space-y-4">
+                  {/* Dedicated Assessment Breadcrumb & Navigation Bar */}
+                  <div className="rounded-2xl border nuera-glass px-4 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const parentMod =
+                          (activeQuiz.moduleId && enteredCourse.modules.find((m) => m.id === activeQuiz.moduleId)) ||
+                          enteredCourse.modules.find((m) => !m.locked) ||
+                          enteredCourse.modules[0];
+                        if (parentMod) openModuleLesson(parentMod);
+                      }}
+                      className="inline-flex items-center gap-1.5 text-xs font-semibold text-teal-700 dark:text-teal-400 hover:underline cursor-pointer min-h-[36px]"
+                    >
+                      <ArrowLeft className="w-3.5 h-3.5 shrink-0 rtl:rotate-180" />
+                      <span>{activeQuiz.moduleId ? t.returnToModuleLecture : t.returnToCourseLectures}</span>
+                    </button>
+
+                    <div className="flex items-center gap-2">
+                      {prevStep && (
+                        <button
+                          type="button"
+                          onClick={() => goToStep(prevStep)}
+                          className="inline-flex items-center gap-1 rounded-lg border nuera-glass-subtle px-2.5 py-1.5 min-h-[36px] text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                        >
+                          <ChevronLeft className="w-3.5 h-3.5 rtl:rotate-180" />
+                          <span>{t.previousBtn}</span>
+                        </button>
+                      )}
+                      {nextStep && (
+                        <button
+                          type="button"
+                          onClick={() => goToStep(nextStep)}
+                          className="inline-flex items-center gap-1 rounded-lg border nuera-glass-subtle px-2.5 py-1.5 min-h-[36px] text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                        >
+                          <span>{t.nextBtn}</span>
+                          <ChevronRight className="w-3.5 h-3.5 rtl:rotate-180" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {activeQuiz.locked ? (
+                    <div className="rounded-2xl border nuera-glass p-6 sm:p-10 text-center space-y-3">
+                      <Lock className="w-10 h-10 text-slate-400 mx-auto" />
+                      <h3 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white">
+                        {t.quizCurrentlyLocked(activeQuiz.title)}
+                      </h3>
+                      <p className="text-sm text-slate-600 dark:text-slate-300 max-w-md mx-auto">
+                        {activeQuiz.isFinalExam
+                          ? t.finalExamLockedDesc(enteredCourse.modules.length)
+                          : t.moduleQuizLockedDesc}
+                      </p>
+                    </div>
+                  ) : (
+                    <QuizEngine
+                      key={activeQuiz.id}
+                      quiz={activeQuiz}
+                      onCompleted={loadDashboard}
+                      onOpenCertifications={onOpenCertifications}
+                    />
+                  )}
+                </div>
+              ) : (
+                <div className="rounded-2xl border nuera-glass p-6 sm:p-10 text-center space-y-3">
+                  <PlayCircle className="w-10 h-10 text-teal-600 mx-auto" />
+                  <h3 className="text-base font-bold text-slate-900 dark:text-white">{t.selectFromSyllabus}</h3>
+                  <p className="text-sm text-slate-600 dark:text-slate-300 max-w-md mx-auto">{t.selectFromSyllabusDesc}</p>
+                  {enteredCourse.unlockedModules === 0 && (
+                    <p className="inline-flex items-center justify-center gap-1.5 text-xs font-semibold text-amber-700 dark:text-amber-400 pt-2">
+                      <Unlock className="w-3.5 h-3.5 shrink-0" />
+                      <span>{t.askAdminUnlock}</span>
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'certifications' && (
+        <div className="space-y-6">
+          <div>
+            <h2 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-white">{t.earnedCertsTitle}</h2>
+            <p className="text-sm text-slate-600 dark:text-slate-300 mt-0.5">{t.earnedCertsDesc}</p>
+          </div>
+
+          {certificates.length === 0 ? (
+            <div className="rounded-2xl border nuera-glass p-8 sm:p-12 text-center space-y-2">
+              <Award className="w-10 h-10 text-slate-400 mx-auto" />
+              <h3 className="text-base font-bold text-slate-900 dark:text-white">{t.noCertsYet}</h3>
+              <p className="text-sm text-slate-500 max-w-md mx-auto">{t.noCertsDesc}</p>
+            </div>
+          ) : (
+            <div className="space-y-8">
+              {certificates.map((cert) => (
+                <CertificateRenderer
+                  key={cert.id}
+                  config={cert.certificateConfig}
+                  studentName={cert.studentName}
+                  credentialTier={cert.credentialTier}
+                  courseTitle={cert.courseTitle}
+                  track={cert.track}
+                  ceCredits={cert.ceCredits}
+                  score={cert.score}
+                  issuedAt={cert.issuedAt}
+                  verificationCode={cert.verificationCode}
+                  printable
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {activeTab === 'forum' && <CommunityForum user={user} />}
+    </div>
+  );
+};

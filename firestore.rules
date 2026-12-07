@@ -1,0 +1,206 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        request.auth.token.email == 'nutritiongate0@gmail.com'
+      );
+    }
+
+    function isValidCourse(data) {
+      return data.keys().hasAll(['title', 'track', 'description', 'ceCredits', 'coverImage', 'certificateConfig', 'isPublished', 'createdAt'])
+        && data.keys().hasOnly(['title', 'track', 'description', 'ceCredits', 'coverImage', 'certificateConfig', 'isPublished', 'createdAt'])
+        && data.title is string && data.title.size() >= 3 && data.title.size() <= 140
+        && data.track is string && data.track.size() >= 2 && data.track.size() <= 80
+        && data.description is string && data.description.size() <= 1000
+        && data.ceCredits is number && data.ceCredits > 0 && data.ceCredits <= 100
+        && data.coverImage is string && data.coverImage.size() <= 300
+        && data.certificateConfig is map
+        && data.isPublished is bool
+        && data.createdAt is string && data.createdAt.size() <= 64;
+    }
+
+    function isValidModule(data) {
+      return data.keys().hasAll(['courseId', 'orderIndex', 'title', 'durationMinutes'])
+        && data.keys().hasOnly(['courseId', 'orderIndex', 'title', 'summary', 'evidenceNotes', 'driveVideoId', 'driveVideoName', 'driveMaterialId', 'driveMaterialName', 'driveMaterialMime', 'durationMinutes'])
+        && isValidId(data.courseId)
+        && data.orderIndex is number && data.orderIndex >= 1 && data.orderIndex <= 1000
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 140
+        && (!('summary' in data) || (data.summary is string && data.summary.size() <= 1000))
+        && (!('evidenceNotes' in data) || (data.evidenceNotes is string && data.evidenceNotes.size() <= 2000))
+        && (!('driveVideoId' in data) || (data.driveVideoId is string && data.driveVideoId.size() <= 120))
+        && (!('driveVideoName' in data) || (data.driveVideoName is string && data.driveVideoName.size() <= 180))
+        && (!('driveMaterialId' in data) || (data.driveMaterialId is string && data.driveMaterialId.size() <= 120))
+        && (!('driveMaterialName' in data) || (data.driveMaterialName is string && data.driveMaterialName.size() <= 180))
+        && (!('driveMaterialMime' in data) || (data.driveMaterialMime is string && data.driveMaterialMime.size() <= 120))
+        && data.durationMinutes is number && data.durationMinutes >= 1 && data.durationMinutes <= 600;
+    }
+
+    function isValidQuiz(data) {
+      return data.keys().hasAll(['courseId', 'isFinalExam', 'title', 'passingScore', 'questions'])
+        && data.keys().hasOnly(['courseId', 'moduleId', 'isFinalExam', 'title', 'passingScore', 'questions'])
+        && isValidId(data.courseId)
+        && (!('moduleId' in data) || data.moduleId == null || isValidId(data.moduleId))
+        && data.isFinalExam is bool
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 140
+        && data.passingScore is number && data.passingScore >= 1 && data.passingScore <= 100
+        && data.questions is list && data.questions.size() >= 1 && data.questions.size() <= 40 && data.questions[0] is map;
+    }
+
+    function isValidForumPost(data) {
+      return data.keys().hasAll(['authorId', 'authorName', 'authorRole', 'authorCredential', 'category', 'title', 'body', 'isPinned', 'createdAt'])
+        && data.keys().hasOnly(['authorId', 'authorName', 'authorRole', 'authorCredential', 'category', 'title', 'body', 'isPinned', 'createdAt'])
+        && data.authorId is string && data.authorId.size() >= 1 && data.authorId.size() <= 128
+        && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 100
+        && data.authorRole in ['admin', 'student']
+        && data.authorCredential is string && data.authorCredential.size() <= 100
+        && data.category is string && data.category.size() <= 64
+        && data.title is string && data.title.size() >= 4 && data.title.size() <= 160
+        && data.body is string && data.body.size() >= 8 && data.body.size() <= 3000
+        && data.isPinned is bool
+        && data.createdAt is string && data.createdAt.size() <= 64;
+    }
+
+    function isValidForumReply(data) {
+      return data.keys().hasAll(['postId', 'authorId', 'authorName', 'authorRole', 'authorCredential', 'body', 'createdAt'])
+        && data.keys().hasOnly(['postId', 'authorId', 'authorName', 'authorRole', 'authorCredential', 'body', 'createdAt'])
+        && isValidId(data.postId)
+        && data.authorId is string && data.authorId.size() >= 1 && data.authorId.size() <= 128
+        && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 100
+        && data.authorRole in ['admin', 'student']
+        && data.authorCredential is string && data.authorCredential.size() <= 100
+        && data.body is string && data.body.size() >= 2 && data.body.size() <= 2000
+        && data.createdAt is string && data.createdAt.size() <= 64;
+    }
+
+    // Server-managed sensitive collections (PII, credentials, MFA secrets, sessions, answer grading)
+    match /admin_auth/{adminId} {
+      allow read, write: if false;
+    }
+
+    match /server_config/{configKey} {
+      allow read, write: if false;
+    }
+
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && isSignedIn() && request.auth.uid == uid;
+      allow list, create, update, delete: if false;
+    }
+
+    match /students/{studentId} {
+      allow read, write: if false;
+    }
+
+    match /sessions/{tokenHash} {
+      allow read, write: if false;
+    }
+
+    match /student_module_unlocks/{unlockId} {
+      allow read, write: if false;
+    }
+
+    match /module_completions/{completionId} {
+      allow read, write: if false;
+    }
+
+    match /quiz_attempts/{attemptId} {
+      allow read, write: if false;
+    }
+
+    // Curriculum collections (Admin-governed)
+    match /courses/{courseId} {
+      allow get: if isValidId(courseId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(courseId) && isAdmin() && isValidCourse(incoming());
+      allow update: if isValidId(courseId) && isAdmin() && isValidCourse(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'track', 'description', 'ceCredits', 'coverImage', 'certificateConfig', 'isPublished']);
+      allow delete: if isValidId(courseId) && isAdmin();
+    }
+
+    match /modules/{moduleId} {
+      allow get: if isValidId(moduleId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(moduleId) && isAdmin() && isValidModule(incoming())
+        && exists(/databases/$(database)/documents/courses/$(incoming().courseId));
+      allow update: if isValidId(moduleId) && isAdmin() && isValidModule(incoming())
+        && incoming().courseId == existing().courseId
+        && incoming().diff(existing()).affectedKeys().hasOnly(['orderIndex', 'title', 'summary', 'evidenceNotes', 'driveVideoId', 'driveVideoName', 'driveMaterialId', 'driveMaterialName', 'driveMaterialMime', 'durationMinutes']);
+      allow delete: if isValidId(moduleId) && isAdmin();
+    }
+
+    match /quizzes/{quizId} {
+      allow get: if isValidId(quizId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(quizId) && isAdmin() && isValidQuiz(incoming())
+        && exists(/databases/$(database)/documents/courses/$(incoming().courseId));
+      allow update: if isValidId(quizId) && isAdmin() && isValidQuiz(incoming())
+        && incoming().courseId == existing().courseId
+        && incoming().diff(existing()).affectedKeys().hasOnly(['moduleId', 'isFinalExam', 'title', 'passingScore', 'questions']);
+      allow delete: if isValidId(quizId) && isAdmin();
+    }
+
+    match /certificates/{certificateId} {
+      allow get: if isValidId(certificateId) && isAdmin();
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /forum_posts/{postId} {
+      allow get: if isValidId(postId) && isSignedIn() && (isAdmin() || existing().authorId == request.auth.uid);
+      allow list: if isSignedIn() && (isAdmin() || resource.data.authorId == request.auth.uid);
+      allow create: if isValidId(postId) && isSignedIn() && isValidForumPost(incoming())
+        && incoming().authorId == request.auth.uid
+        && (isAdmin() || (incoming().authorRole == 'student' && incoming().isPinned == false));
+      allow update: if isValidId(postId) && isSignedIn() && isValidForumPost(incoming())
+        && incoming().authorId == existing().authorId
+        && incoming().authorRole == existing().authorRole
+        && incoming().createdAt == existing().createdAt
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['category', 'title', 'body', 'isPinned'])) ||
+          (existing().authorId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['category', 'title', 'body']))
+        );
+      allow delete: if isValidId(postId) && isSignedIn() && (isAdmin() || existing().authorId == request.auth.uid);
+    }
+
+    match /forum_replies/{replyId} {
+      allow get: if isValidId(replyId) && isSignedIn() && (isAdmin() || existing().authorId == request.auth.uid);
+      allow list: if isSignedIn() && (isAdmin() || resource.data.authorId == request.auth.uid);
+      allow create: if isValidId(replyId) && isSignedIn() && isValidForumReply(incoming())
+        && incoming().authorId == request.auth.uid
+        && (isAdmin() || incoming().authorRole == 'student')
+        && exists(/databases/$(database)/documents/forum_posts/$(incoming().postId));
+      allow update: if isValidId(replyId) && isSignedIn() && isValidForumReply(incoming())
+        && (isAdmin() || existing().authorId == request.auth.uid)
+        && incoming().postId == existing().postId
+        && incoming().authorId == existing().authorId
+        && incoming().authorRole == existing().authorRole
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['body']);
+      allow delete: if isValidId(replyId) && isSignedIn() && (isAdmin() || existing().authorId == request.auth.uid);
+    }
+  }
+}

@@ -1,0 +1,2124 @@
+import 'dotenv/config';
+import crypto from 'node:crypto';
+import http from 'node:http';
+import path from 'node:path';
+import express from 'express';
+import type { Request, Response, NextFunction } from 'express';
+import { createServer as createViteServer } from 'vite';
+import { getAuth as getFirebaseAdminAuth } from 'firebase-admin/auth';
+import {
+  adminApp,
+  COLLECTIONS,
+  firestore,
+  getCredentialVaultKey,
+  isFirestorePermissionError,
+  type CertificateConfig,
+} from './server/db.ts';
+import { seedInitialCurriculum } from './server/seed.ts';
+import {
+  decryptCredential,
+  encryptCredential,
+  extractDriveFileId,
+  generateCertificateCode,
+  generateSecureStudentPassword,
+  generateSessionToken,
+  hashPassword,
+  hashToken,
+  isValidDriveFileId,
+  isValidPhone,
+  normalizePhone,
+  verifyPassword,
+} from './server/security.ts';
+
+const app = express();
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '2mb' }));
+
+const ACADEMY_OWNER_EMAIL = (process.env.ADMIN_EMAIL?.trim() || 'nutritiongate0@gmail.com').toLowerCase();
+
+// Ephemeral HMAC key for short-lived media tickets (in-memory fallback if env unset)
+const MEDIA_SIGNING_KEY = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+
+// In-memory Admin Google Drive OAuth token vault (never persisted to disk, never exposed to students)
+let activeAdminDriveAccessToken: string | null = null;
+let activeAdminDriveConnectedBy: string | null = null;
+let activeAdminDriveUpdatedAt: number = 0;
+
+// Simple sliding-window rate limiter for auth endpoints
+const authRateMap = new Map<string, { count: number; resetAt: number }>();
+function checkRateLimit(key: string, maxRequests = 20, windowMs = 15 * 60 * 1000): boolean {
+  const now = Date.now();
+  const entry = authRateMap.get(key);
+  if (!entry || now > entry.resetAt) {
+    authRateMap.set(key, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  if (entry.count >= maxRequests) return false;
+  entry.count += 1;
+  return true;
+}
+
+// Express 4 async route wrapper
+const asyncHandler =
+  (fn: (req: AuthenticatedRequest, res: Response, next: NextFunction) => Promise<void>) =>
+  (req: Request, res: Response, next: NextFunction) => {
+    Promise.resolve(fn(req as AuthenticatedRequest, res, next)).catch(next);
+  };
+
+// Security headers middleware
+app.use((_req: Request, res: Response, next: NextFunction) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  next();
+});
+
+interface SessionContext {
+  tokenHash: string;
+  userId: string;
+  role: 'admin' | 'student';
+  fullName: string;
+  username: string;
+  credentialTier: string;
+}
+
+interface AuthenticatedRequest extends Request {
+  sessionCtx?: SessionContext;
+}
+
+function getBearerToken(req: Request): string | null {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ')) return null;
+  return header.slice(7).trim();
+}
+
+async function loadSession(rawToken: string): Promise<SessionContext | null> {
+  const tHash = hashToken(rawToken);
+  const now = Date.now();
+  const sessRef = firestore.collection(COLLECTIONS.sessions).doc(tHash);
+  const sessSnap = await sessRef.get();
+  if (!sessSnap.exists) return null;
+
+  const sess = sessSnap.data() as {
+    userId: string;
+    role: 'admin' | 'student';
+    email?: string;
+    expiresAt: number;
+  };
+
+  if (!sess || sess.expiresAt < now) {
+    await sessRef.delete().catch(() => {});
+    return null;
+  }
+
+  if (sess.role === 'admin') {
+    const adminSnap = await firestore.collection(COLLECTIONS.adminAuth).doc('admin_1').get();
+    const admin = adminSnap.exists
+      ? (adminSnap.data() as { fullName?: string; email?: string })
+      : undefined;
+    return {
+      tokenHash: tHash,
+      userId: sess.userId,
+      role: 'admin',
+      fullName: admin?.fullName || 'Platform Administrator',
+      username: admin?.email || sess.email || ACADEMY_OWNER_EMAIL,
+      credentialTier: 'Academy Director & Admin',
+    };
+  }
+
+  const studentSnap = await firestore.collection(COLLECTIONS.students).doc(sess.userId).get();
+  if (!studentSnap.exists) return null;
+  const student = studentSnap.data() as {
+    fullName: string;
+    phone: string;
+    credentialTier: string;
+    status: string;
+  };
+  if (student.status !== 'active') return null;
+
+  return {
+    tokenHash: tHash,
+    userId: studentSnap.id,
+    role: 'student',
+    fullName: student.fullName,
+    username: student.phone,
+    credentialTier: student.credentialTier,
+  };
+}
+
+function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  const token = getBearerToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  loadSession(token)
+    .then((ctx) => {
+      if (!ctx) {
+        res.status(401).json({ error: 'Session expired. Please sign in again.' });
+        return;
+      }
+      req.sessionCtx = ctx;
+      next();
+    })
+    .catch(next);
+}
+
+function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  requireAuth(req, res, () => {
+    if (req.sessionCtx?.role !== 'admin') {
+      res.status(403).json({ error: 'Administrator privileges required.' });
+      return;
+    }
+    next();
+  });
+}
+
+async function deleteCollectionMatches(collectionName: string, field: string, value: string): Promise<void> {
+  const snap = await firestore.collection(collectionName).where(field, '==', value).get();
+  if (snap.empty) return;
+  const batch = firestore.batch();
+  for (const docSnap of snap.docs) {
+    batch.delete(docSnap.ref);
+  }
+  await batch.commit();
+}
+
+// ==========================================
+// AUTHENTICATION ROUTES (PASSWORD & GMAIL)
+// ==========================================
+
+function getConfiguredAdminPasscode(): string | null {
+  const val = process.env.ADMIN_PASSCODE?.trim();
+  if (!val || val === 'MY_ADMIN_PASSCODE') return null;
+  return val;
+}
+
+app.get(
+  '/api/auth/bootstrap-status',
+  asyncHandler(async (_req, res) => {
+    await seedInitialCurriculum().catch(() => {});
+    const adminSnap = await firestore.collection(COLLECTIONS.adminAuth).doc('admin_1').get();
+    const envPasscodeActive = Boolean(getConfiguredAdminPasscode());
+    const adminData = adminSnap.exists ? (adminSnap.data() as { email?: string }) : undefined;
+    res.json({
+      needsAdminSetup: !adminSnap.exists && !envPasscodeActive,
+      envPasscodeActive,
+      adminEmailHint: adminData?.email,
+    });
+  })
+);
+
+app.post(
+  '/api/auth/admin-setup',
+  asyncHandler(async (req, res) => {
+    const adminRef = firestore.collection(COLLECTIONS.adminAuth).doc('admin_1');
+    const adminSnap = await adminRef.get();
+    const envPasscodeActive = Boolean(getConfiguredAdminPasscode());
+    if (adminSnap.exists || envPasscodeActive) {
+      res.status(403).json({ error: 'Administrator account is already configured.' });
+      return;
+    }
+
+    const { fullName, email, password } = req.body ?? {};
+    if (
+      typeof fullName !== 'string' ||
+      typeof email !== 'string' ||
+      typeof password !== 'string' ||
+      fullName.trim().length < 2 ||
+      fullName.trim().length > 80 ||
+      !email.includes('@') ||
+      password.length < 8
+    ) {
+      res.status(400).json({ error: 'Provide a valid full name, email address, and password (minimum 8 characters).' });
+      return;
+    }
+
+    const normalizedEmail = email.trim().toLowerCase();
+    const passwordHash = hashPassword(password);
+    const nowIso = new Date().toISOString();
+
+    await adminRef.set({
+      username: 'Admin',
+      fullName: fullName.trim(),
+      email: normalizedEmail,
+      passwordHash,
+      createdAt: nowIso,
+    });
+
+    const { rawToken, tokenHash } = generateSessionToken();
+    const now = Date.now();
+    await firestore.collection(COLLECTIONS.sessions).doc(tokenHash).set({
+      userId: 'admin_1',
+      role: 'admin',
+      email: normalizedEmail,
+      expiresAt: now + 12 * 60 * 60 * 1000,
+      createdAt: now,
+    });
+
+    res.json({
+      token: rawToken,
+      user: {
+        id: 'admin_1',
+        role: 'admin',
+        fullName: fullName.trim(),
+        username: normalizedEmail,
+        credentialTier: 'Academy Director & Admin',
+      },
+    });
+  })
+);
+
+app.post(
+  '/api/auth/login',
+  asyncHandler(async (req, res) => {
+    const clientIp = req.ip || 'unknown';
+    const { role, username, password } = req.body ?? {};
+    if (
+      (role !== 'admin' && role !== 'student') ||
+      typeof username !== 'string' ||
+      typeof password !== 'string' ||
+      !username.trim() ||
+      !password
+    ) {
+      res.status(400).json({ error: 'Role, username, and password are required.' });
+      return;
+    }
+
+    if (!checkRateLimit(`login:${clientIp}:${username.trim()}`)) {
+      res.status(429).json({ error: 'Too many authentication attempts. Please wait 15 minutes.' });
+      return;
+    }
+
+    if (role === 'admin') {
+      const envPasscode = getConfiguredAdminPasscode();
+      const adminRef = firestore.collection(COLLECTIONS.adminAuth).doc('admin_1');
+      const adminSnap = await adminRef.get();
+      const adminRow = adminSnap.exists
+        ? (adminSnap.data() as {
+            username: string;
+            fullName: string;
+            email: string;
+            passwordHash: string;
+          })
+        : undefined;
+
+      let authenticated = false;
+      const normalizedInput = username.trim().toLowerCase();
+      if (adminRow) {
+        const matchesIdentity =
+          adminRow.email.toLowerCase() === normalizedInput || adminRow.username.toLowerCase() === normalizedInput;
+        if (matchesIdentity && verifyPassword(password, adminRow.passwordHash)) {
+          authenticated = true;
+        }
+      }
+      if (!authenticated && envPasscode) {
+        const matchesIdentity = adminRow
+          ? adminRow.email.toLowerCase() === normalizedInput || adminRow.username.toLowerCase() === normalizedInput
+          : normalizedInput === 'admin' || normalizedInput === ACADEMY_OWNER_EMAIL;
+        const a = Buffer.from(password);
+        const b = Buffer.from(envPasscode);
+        if (matchesIdentity && a.length === b.length && crypto.timingSafeEqual(a, b)) {
+          authenticated = true;
+        }
+      }
+
+      if (!authenticated) {
+        res.status(401).json({
+          error: !adminRow
+            ? 'No custom Admin password is saved in Firestore yet. Click "Sign in with Google (Gmail)" below or enter your configured ADMIN_PASSCODE secret, then set your Admin password in Overview.'
+            : 'Invalid administrator credentials.',
+        });
+        return;
+      }
+
+      const resolvedEmail = adminRow?.email || (normalizedInput.includes('@') ? normalizedInput : ACADEMY_OWNER_EMAIL);
+      const resolvedName = adminRow?.fullName || 'Platform Administrator';
+      const { rawToken, tokenHash } = generateSessionToken();
+      const now = Date.now();
+      await firestore.collection(COLLECTIONS.sessions).doc(tokenHash).set({
+        userId: 'admin_1',
+        role: 'admin',
+        email: resolvedEmail,
+        expiresAt: now + 12 * 60 * 60 * 1000,
+        createdAt: now,
+      });
+
+      res.json({
+        token: rawToken,
+        user: {
+          id: 'admin_1',
+          role: 'admin',
+          fullName: resolvedName,
+          username: resolvedEmail,
+          credentialTier: 'Academy Director & Admin',
+        },
+      });
+      return;
+    }
+
+    // Student login (phone number or linked email + password)
+    const trimmedUsername = username.trim();
+    const studentSnap = trimmedUsername.includes('@')
+      ? await firestore
+          .collection(COLLECTIONS.students)
+          .where('email', '==', trimmedUsername.toLowerCase())
+          .limit(1)
+          .get()
+      : await firestore
+          .collection(COLLECTIONS.students)
+          .where('phone', '==', normalizePhone(trimmedUsername))
+          .limit(1)
+          .get();
+
+    const studentDoc = studentSnap.docs[0];
+    const student = studentDoc
+      ? (studentDoc.data() as {
+          fullName: string;
+          phone: string;
+          credentialTier: string;
+          passwordHash: string;
+          status: string;
+        })
+      : undefined;
+
+    if (!studentDoc || !student || student.status !== 'active' || !verifyPassword(password, student.passwordHash)) {
+      res.status(401).json({ error: 'Invalid phone number/email or password.' });
+      return;
+    }
+
+    const { rawToken, tokenHash } = generateSessionToken();
+    const now = Date.now();
+    await firestore.collection(COLLECTIONS.sessions).doc(tokenHash).set({
+      userId: studentDoc.id,
+      role: 'student',
+      expiresAt: now + 12 * 60 * 60 * 1000,
+      createdAt: now,
+    });
+
+    res.json({
+      token: rawToken,
+      user: {
+        id: studentDoc.id,
+        role: 'student',
+        fullName: student.fullName,
+        username: student.phone,
+        credentialTier: student.credentialTier,
+      },
+    });
+  })
+);
+
+app.post(
+  '/api/auth/google',
+  asyncHandler(async (req, res) => {
+    const clientIp = req.ip || 'unknown';
+    const { idToken, role } = req.body ?? {};
+    if ((role !== 'admin' && role !== 'student') || typeof idToken !== 'string' || idToken.length < 20) {
+      res.status(400).json({ error: 'Valid Google sign-in token and portal role are required.' });
+      return;
+    }
+
+    if (!checkRateLimit(`google:${clientIp}`, 30, 15 * 60 * 1000)) {
+      res.status(429).json({ error: 'Too many Google sign-in attempts. Please wait 15 minutes.' });
+      return;
+    }
+
+    let decoded: { email?: string; email_verified?: boolean; name?: string };
+    try {
+      decoded = await getFirebaseAdminAuth(adminApp).verifyIdToken(idToken);
+    } catch {
+      res.status(401).json({ error: 'Google sign-in verification failed. Please try again.' });
+      return;
+    }
+
+    if (!decoded.email || decoded.email_verified !== true) {
+      res.status(401).json({ error: 'Your Google account must have a verified email address.' });
+      return;
+    }
+
+    const googleEmail = decoded.email.trim().toLowerCase();
+    const adminSnap = await firestore.collection(COLLECTIONS.adminAuth).doc('admin_1').get();
+    const adminRow = adminSnap.exists
+      ? (adminSnap.data() as { fullName?: string; email?: string })
+      : undefined;
+    const isAuthorizedAdmin =
+      googleEmail === ACADEMY_OWNER_EMAIL ||
+      Boolean(adminRow?.email && adminRow.email.toLowerCase() === googleEmail);
+
+    const signInAsAdmin = async () => {
+      const resolvedName = adminRow?.fullName || decoded.name || 'Platform Administrator';
+      const { rawToken, tokenHash } = generateSessionToken();
+      const now = Date.now();
+      await firestore.collection(COLLECTIONS.sessions).doc(tokenHash).set({
+        userId: 'admin_1',
+        role: 'admin',
+        email: googleEmail,
+        expiresAt: now + 12 * 60 * 60 * 1000,
+        createdAt: now,
+      });
+
+      res.json({
+        token: rawToken,
+        user: {
+          id: 'admin_1',
+          role: 'admin',
+          fullName: resolvedName,
+          username: googleEmail,
+          credentialTier: 'Academy Director & Admin',
+        },
+      });
+    };
+
+    if (role === 'admin') {
+      if (!isAuthorizedAdmin) {
+        res.status(401).json({
+          error: `The Google account (${googleEmail}) is not authorized as an Academy Administrator.`,
+        });
+        return;
+      }
+      await signInAsAdmin();
+      return;
+    }
+
+    // Student Google Sign-In
+    const studentSnap = await firestore
+      .collection(COLLECTIONS.students)
+      .where('email', '==', googleEmail)
+      .limit(1)
+      .get();
+
+    const studentDoc = studentSnap.docs[0];
+    const student = studentDoc
+      ? (studentDoc.data() as {
+          fullName: string;
+          phone: string;
+          credentialTier: string;
+          status: string;
+        })
+      : undefined;
+
+    if (!studentDoc || !student) {
+      if (isAuthorizedAdmin) {
+        await signInAsAdmin();
+        return;
+      }
+      res.status(401).json({
+        error: `No student profile is linked to ${googleEmail}. Sign in with your phone number and password, or ask your Admin to link your Gmail.`,
+      });
+      return;
+    }
+
+    if (student.status !== 'active') {
+      res.status(401).json({ error: 'This student account is currently suspended.' });
+      return;
+    }
+
+    const { rawToken, tokenHash } = generateSessionToken();
+    const now = Date.now();
+    await firestore.collection(COLLECTIONS.sessions).doc(tokenHash).set({
+      userId: studentDoc.id,
+      role: 'student',
+      expiresAt: now + 12 * 60 * 60 * 1000,
+      createdAt: now,
+    });
+
+    res.json({
+      token: rawToken,
+      user: {
+        id: studentDoc.id,
+        role: 'student',
+        fullName: student.fullName,
+        username: student.phone,
+        credentialTier: student.credentialTier,
+      },
+    });
+  })
+);
+
+app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const ctx = req.sessionCtx!;
+  res.json({
+    user: {
+      id: ctx.userId,
+      role: ctx.role,
+      fullName: ctx.fullName,
+      username: ctx.username,
+      credentialTier: ctx.credentialTier,
+    },
+  });
+});
+
+app.post(
+  '/api/auth/logout',
+  asyncHandler(async (req, res) => {
+    const token = getBearerToken(req);
+    if (token) {
+      await firestore.collection(COLLECTIONS.sessions).doc(hashToken(token)).delete();
+    }
+    res.json({ ok: true });
+  })
+);
+
+// ==========================================
+// ADMIN: GOOGLE DRIVE SESSION & MEDIA RELAY
+// ==========================================
+
+app.post('/api/admin/drive-token', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const { accessToken } = req.body ?? {};
+  if (typeof accessToken !== 'string' || accessToken.length < 20 || accessToken.length > 4096) {
+    res.status(400).json({ error: 'Invalid Google Drive access token.' });
+    return;
+  }
+  activeAdminDriveAccessToken = accessToken;
+  activeAdminDriveConnectedBy = req.sessionCtx!.username;
+  activeAdminDriveUpdatedAt = Date.now();
+  res.json({ connected: true, connectedBy: activeAdminDriveConnectedBy });
+});
+
+app.delete('/api/admin/drive-token', requireAdmin, (_req: Request, res: Response) => {
+  activeAdminDriveAccessToken = null;
+  activeAdminDriveConnectedBy = null;
+  activeAdminDriveUpdatedAt = 0;
+  res.json({ connected: false });
+});
+
+app.get('/api/admin/drive-status', requireAdmin, (_req: Request, res: Response) => {
+  const fresh = Boolean(activeAdminDriveAccessToken && Date.now() - activeAdminDriveUpdatedAt < 55 * 60 * 1000);
+  res.json({
+    connected: fresh,
+    connectedBy: fresh ? activeAdminDriveConnectedBy : null,
+  });
+});
+
+app.get(
+  '/api/admin/account',
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const adminSnap = await firestore.collection(COLLECTIONS.adminAuth).doc('admin_1').get();
+    const data = adminSnap.exists
+      ? (adminSnap.data() as { fullName?: string; email?: string; username?: string })
+      : undefined;
+    res.json({
+      hasSavedPassword: adminSnap.exists,
+      fullName: data?.fullName || req.sessionCtx!.fullName,
+      email: data?.email || req.sessionCtx!.username,
+      username: data?.username || 'Admin',
+    });
+  })
+);
+
+app.put(
+  '/api/admin/account',
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const { fullName, email, password } = req.body ?? {};
+    if (
+      typeof fullName !== 'string' ||
+      typeof email !== 'string' ||
+      typeof password !== 'string' ||
+      fullName.trim().length < 2 ||
+      fullName.trim().length > 80 ||
+      !email.includes('@') ||
+      password.length < 8 ||
+      password.length > 200
+    ) {
+      res.status(400).json({ error: 'Provide a valid full name, email address, and password (minimum 8 characters).' });
+      return;
+    }
+
+    const normalizedEmail = email.trim().toLowerCase();
+    const passwordHash = hashPassword(password);
+    const adminRef = firestore.collection(COLLECTIONS.adminAuth).doc('admin_1');
+    const existing = await adminRef.get();
+    const createdAt = existing.exists
+      ? ((existing.data()?.createdAt as string | undefined) || new Date().toISOString())
+      : new Date().toISOString();
+
+    await adminRef.set({
+      username: 'Admin',
+      fullName: fullName.trim(),
+      email: normalizedEmail,
+      passwordHash,
+      createdAt,
+    });
+
+    res.json({
+      ok: true,
+      hasSavedPassword: true,
+      fullName: fullName.trim(),
+      email: normalizedEmail,
+    });
+  })
+);
+
+// ==========================================
+// ADMIN: STUDENT ACCOUNT PROVISIONING
+// ==========================================
+
+app.get(
+  '/api/admin/students',
+  requireAdmin,
+  asyncHandler(async (_req, res) => {
+    const vaultKey = await getCredentialVaultKey();
+    const [studentsSnap, unlocksSnap] = await Promise.all([
+      firestore.collection(COLLECTIONS.students).orderBy('createdAt', 'desc').limit(200).get(),
+      firestore.collection(COLLECTIONS.studentModuleUnlocks).get(),
+    ]);
+
+    const unlockMap = new Map<string, string[]>();
+    for (const uDoc of unlocksSnap.docs) {
+      const u = uDoc.data() as { studentId: string; moduleId: string };
+      const arr = unlockMap.get(u.studentId) || [];
+      arr.push(u.moduleId);
+      unlockMap.set(u.studentId, arr);
+    }
+
+    res.json({
+      students: studentsSnap.docs.map((docSnap) => {
+        const s = docSnap.data() as {
+          fullName: string;
+          phone: string;
+          email?: string;
+          credentialTier: string;
+          passwordEncrypted?: string;
+          status: 'active' | 'suspended';
+          createdAt: string;
+        };
+        return {
+          id: docSnap.id,
+          fullName: s.fullName,
+          phone: s.phone,
+          email: s.email || null,
+          credentialTier: s.credentialTier,
+          assignedPassword: s.passwordEncrypted ? decryptCredential(s.passwordEncrypted, vaultKey) : null,
+          status: s.status,
+          createdAt: s.createdAt,
+          unlockedModuleIds: unlockMap.get(docSnap.id) || [],
+        };
+      }),
+    });
+  })
+);
+
+app.post(
+  '/api/admin/students',
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const { fullName, phone, email, credentialTier, initialModuleIds } = req.body ?? {};
+    if (
+      typeof fullName !== 'string' ||
+      typeof phone !== 'string' ||
+      fullName.trim().length < 2 ||
+      fullName.trim().length > 100 ||
+      !isValidPhone(phone)
+    ) {
+      res.status(400).json({ error: 'Valid full name and phone number (7–15 digits) are required.' });
+      return;
+    }
+
+    const normalizedEmail = typeof email === 'string' && email.trim() ? email.trim().toLowerCase() : null;
+    if (normalizedEmail && (!normalizedEmail.includes('@') || normalizedEmail.length > 160)) {
+      res.status(400).json({ error: 'Provide a valid Gmail / email address or leave it blank.' });
+      return;
+    }
+
+    const normalizedPhone = normalizePhone(phone);
+    const existingSnap = await firestore
+      .collection(COLLECTIONS.students)
+      .where('phone', '==', normalizedPhone)
+      .limit(1)
+      .get();
+    if (!existingSnap.empty) {
+      res.status(409).json({ error: 'A student account with this phone number already exists.' });
+      return;
+    }
+
+    if (normalizedEmail) {
+      const existingEmailSnap = await firestore
+        .collection(COLLECTIONS.students)
+        .where('email', '==', normalizedEmail)
+        .limit(1)
+        .get();
+      if (!existingEmailSnap.empty) {
+        res.status(409).json({ error: 'A student account with this Gmail address already exists.' });
+        return;
+      }
+    }
+
+    const tier =
+      typeof credentialTier === 'string' && credentialTier.trim().length > 0
+        ? credentialTier.trim().slice(0, 80)
+        : 'Clinical Dietitian (RD)';
+
+    const vaultKey = await getCredentialVaultKey();
+    const generatedPassword = generateSecureStudentPassword();
+    const passwordHash = hashPassword(generatedPassword);
+    const passwordEncrypted = encryptCredential(generatedPassword, vaultKey);
+
+    const id = `stu_${crypto.randomUUID().slice(0, 12)}`;
+    const nowIso = new Date().toISOString();
+
+    const batch = firestore.batch();
+    const studentPayload: Record<string, unknown> = {
+      fullName: fullName.trim(),
+      phone: normalizedPhone,
+      credentialTier: tier,
+      passwordHash,
+      passwordEncrypted,
+      status: 'active',
+      createdAt: nowIso,
+    };
+    if (normalizedEmail) {
+      studentPayload.email = normalizedEmail;
+    }
+    batch.set(firestore.collection(COLLECTIONS.students).doc(id), studentPayload);
+
+    const unlockedModuleIds: string[] = [];
+    if (Array.isArray(initialModuleIds)) {
+      for (const modId of initialModuleIds) {
+        if (typeof modId === 'string') {
+          const modSnap = await firestore.collection(COLLECTIONS.modules).doc(modId).get();
+          if (modSnap.exists) {
+            batch.set(firestore.collection(COLLECTIONS.studentModuleUnlocks).doc(`${id}_${modId}`), {
+              studentId: id,
+              moduleId: modId,
+              unlockedBy: 'admin_1',
+              unlockedAt: nowIso,
+            });
+            unlockedModuleIds.push(modId);
+          }
+        }
+      }
+    }
+
+    await batch.commit();
+
+    res.status(201).json({
+      student: {
+        id,
+        fullName: fullName.trim(),
+        phone: normalizedPhone,
+        email: normalizedEmail,
+        credentialTier: tier,
+        assignedPassword: generatedPassword,
+        status: 'active',
+        createdAt: nowIso,
+        unlockedModuleIds,
+      },
+      generatedPassword,
+    });
+  })
+);
+
+app.patch(
+  '/api/admin/students/:studentId/email',
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const { studentId } = req.params;
+    const { email } = req.body ?? {};
+    const studentRef = firestore.collection(COLLECTIONS.students).doc(studentId);
+    const studentSnap = await studentRef.get();
+    if (!studentSnap.exists) {
+      res.status(404).json({ error: 'Student not found.' });
+      return;
+    }
+
+    const normalizedEmail = typeof email === 'string' && email.trim() ? email.trim().toLowerCase() : null;
+    if (normalizedEmail && (!normalizedEmail.includes('@') || normalizedEmail.length > 160)) {
+      res.status(400).json({ error: 'Provide a valid Gmail / email address or leave it blank.' });
+      return;
+    }
+
+    if (normalizedEmail) {
+      const existingEmailSnap = await firestore
+        .collection(COLLECTIONS.students)
+        .where('email', '==', normalizedEmail)
+        .limit(1)
+        .get();
+      if (!existingEmailSnap.empty && existingEmailSnap.docs[0].id !== studentId) {
+        res.status(409).json({ error: 'Another student account is already linked to this Gmail address.' });
+        return;
+      }
+      await studentRef.update({ email: normalizedEmail });
+    } else {
+      await studentRef.update({ email: '' });
+    }
+
+    res.json({ ok: true, email: normalizedEmail });
+  })
+);
+
+app.post(
+  '/api/admin/students/:studentId/reset-credentials',
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const { studentId } = req.params;
+    const studentRef = firestore.collection(COLLECTIONS.students).doc(studentId);
+    const studentSnap = await studentRef.get();
+    if (!studentSnap.exists) {
+      res.status(404).json({ error: 'Student not found.' });
+      return;
+    }
+
+    const student = studentSnap.data() as { fullName: string; phone: string };
+    const vaultKey = await getCredentialVaultKey();
+    const generatedPassword = generateSecureStudentPassword();
+    const passwordHash = hashPassword(generatedPassword);
+    const passwordEncrypted = encryptCredential(generatedPassword, vaultKey);
+
+    await studentRef.update({
+      passwordHash,
+      passwordEncrypted,
+    });
+    await deleteCollectionMatches(COLLECTIONS.sessions, 'userId', studentId);
+
+    res.json({
+      phone: student.phone,
+      fullName: student.fullName,
+      generatedPassword,
+    });
+  })
+);
+
+app.patch(
+  '/api/admin/students/:studentId/status',
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const { studentId } = req.params;
+    const { status } = req.body ?? {};
+    if (status !== 'active' && status !== 'suspended') {
+      res.status(400).json({ error: 'Invalid status value.' });
+      return;
+    }
+    const studentRef = firestore.collection(COLLECTIONS.students).doc(studentId);
+    const snap = await studentRef.get();
+    if (!snap.exists) {
+      res.status(404).json({ error: 'Student not found.' });
+      return;
+    }
+    await studentRef.update({ status });
+    if (status === 'suspended') {
+      await deleteCollectionMatches(COLLECTIONS.sessions, 'userId', studentId);
+    }
+    res.json({ ok: true, status });
+  })
+);
+
+app.post(
+  '/api/admin/unlocks',
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const { studentId, moduleIds, unlock } = req.body ?? {};
+    if (typeof studentId !== 'string' || !Array.isArray(moduleIds) || typeof unlock !== 'boolean') {
+      res.status(400).json({ error: 'studentId, moduleIds array, and unlock boolean are required.' });
+      return;
+    }
+
+    const studentSnap = await firestore.collection(COLLECTIONS.students).doc(studentId).get();
+    if (!studentSnap.exists) {
+      res.status(404).json({ error: 'Student not found.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const batch = firestore.batch();
+    if (unlock) {
+      for (const modId of moduleIds) {
+        if (typeof modId === 'string') {
+          const modSnap = await firestore.collection(COLLECTIONS.modules).doc(modId).get();
+          if (modSnap.exists) {
+            batch.set(firestore.collection(COLLECTIONS.studentModuleUnlocks).doc(`${studentId}_${modId}`), {
+              studentId,
+              moduleId: modId,
+              unlockedBy: 'admin_1',
+              unlockedAt: nowIso,
+            });
+          }
+        }
+      }
+    } else {
+      for (const modId of moduleIds) {
+        if (typeof modId === 'string') {
+          batch.delete(firestore.collection(COLLECTIONS.studentModuleUnlocks).doc(`${studentId}_${modId}`));
+        }
+      }
+    }
+    await batch.commit();
+
+    const updatedSnap = await firestore
+      .collection(COLLECTIONS.studentModuleUnlocks)
+      .where('studentId', '==', studentId)
+      .get();
+
+    res.json({
+      unlockedModuleIds: updatedSnap.docs.map((d) => (d.data() as { moduleId: string }).moduleId),
+    });
+  })
+);
+
+// ==========================================
+// ADMIN: COURSE, MODULE, QUIZ & CERT STUDIO
+// ==========================================
+
+app.get(
+  '/api/admin/courses',
+  requireAdmin,
+  asyncHandler(async (_req, res) => {
+    await seedInitialCurriculum().catch(() => {});
+    const [coursesSnap, modulesSnap, quizzesSnap] = await Promise.all([
+      firestore.collection(COLLECTIONS.courses).orderBy('createdAt', 'desc').limit(100).get(),
+      firestore.collection(COLLECTIONS.modules).orderBy('orderIndex', 'asc').get(),
+      firestore.collection(COLLECTIONS.quizzes).get(),
+    ]);
+
+    const modulesList: Array<Record<string, any> & { id: string }> = modulesSnap.docs.map((d) => ({
+      ...(d.data() as Record<string, any>),
+      id: d.id,
+    }));
+    const quizzesList: Array<Record<string, any> & { id: string }> = quizzesSnap.docs.map((d) => ({
+      ...(d.data() as Record<string, any>),
+      id: d.id,
+    }));
+
+    res.json({
+      courses: coursesSnap.docs.map((cDoc) => {
+        const c = cDoc.data() as Record<string, any>;
+        return {
+          id: cDoc.id,
+          title: c.title,
+          track: c.track,
+          description: c.description,
+          ceCredits: c.ceCredits,
+          coverImage: c.coverImage,
+          certificateConfig: c.certificateConfig,
+          isPublished: Boolean(c.isPublished),
+          createdAt: c.createdAt,
+          modules: modulesList
+            .filter((m) => m.courseId === cDoc.id)
+            .map((m) => ({
+              id: m.id,
+              courseId: m.courseId,
+              orderIndex: m.orderIndex,
+              title: m.title,
+              summary: m.summary || '',
+              evidenceNotes: m.evidenceNotes || '',
+              driveVideoId: m.driveVideoId || '',
+              driveVideoName: m.driveVideoName || '',
+              driveMaterialId: m.driveMaterialId || '',
+              driveMaterialName: m.driveMaterialName || '',
+              driveMaterialMime: m.driveMaterialMime || '',
+              durationMinutes: m.durationMinutes,
+            })),
+          quizzes: quizzesList
+            .filter((q) => q.courseId === cDoc.id)
+            .map((q) => ({
+              id: q.id,
+              courseId: q.courseId,
+              moduleId: q.moduleId ?? null,
+              isFinalExam: Boolean(q.isFinalExam),
+              title: q.title,
+              passingScore: q.passingScore,
+              questions: Array.isArray(q.questions) ? q.questions : [],
+            })),
+        };
+      }),
+    });
+  })
+);
+
+app.post(
+  '/api/admin/courses',
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const { title, track, description, ceCredits, coverImage, certificateConfig } = req.body ?? {};
+    if (
+      typeof title !== 'string' ||
+      typeof track !== 'string' ||
+      typeof description !== 'string' ||
+      title.trim().length < 3 ||
+      title.trim().length > 140
+    ) {
+      res.status(400).json({ error: 'Course title, track, and description are required.' });
+      return;
+    }
+
+    const id = `course_${crypto.randomUUID().slice(0, 10)}`;
+    const nowIso = new Date().toISOString();
+    const safeCover =
+      typeof coverImage === 'string' && coverImage.startsWith('/src/assets/images/')
+        ? coverImage
+        : '/src/assets/images/course_medical_nutrition_1796445110340.jpg';
+
+    const safeCertConfig: CertificateConfig = {
+      title: String(certificateConfig?.title || 'Certificate of Clinical Mastery').slice(0, 100),
+      subtitle: String(certificateConfig?.subtitle || title.trim()).slice(0, 120),
+      signatoryName: String(certificateConfig?.signatoryName || 'Dr. Nadia Al-Mansoor, PhD, RD').slice(0, 80),
+      signatoryTitle: String(certificateConfig?.signatoryTitle || 'Clinical Curriculum Director · NuEra Academy').slice(
+        0,
+        100
+      ),
+      accreditationCode: String(certificateConfig?.accreditationCode || `NUERA-${Date.now().toString().slice(-6)}`).slice(
+        0,
+        40
+      ),
+      accentColor: /^#[0-9A-Fa-f]{6}$/.test(certificateConfig?.accentColor) ? certificateConfig.accentColor : '#007B8A',
+      sealText: String(certificateConfig?.sealText || 'NUERA CERTIFIED').slice(0, 40),
+      templateStyle: ['clinical-classic', 'modern-ribbon', 'executive-dark'].includes(certificateConfig?.templateStyle)
+        ? certificateConfig.templateStyle
+        : 'clinical-classic',
+    };
+
+    await firestore.collection(COLLECTIONS.courses).doc(id).set({
+      title: title.trim(),
+      track: track.trim().slice(0, 80),
+      description: description.trim().slice(0, 1000),
+      ceCredits: Number(ceCredits) > 0 ? Number(ceCredits) : 2.0,
+      coverImage: safeCover,
+      certificateConfig: safeCertConfig,
+      isPublished: true,
+      createdAt: nowIso,
+    });
+
+    res.status(201).json({ id });
+  })
+);
+
+app.put(
+  '/api/admin/courses/:courseId',
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const { courseId } = req.params;
+    const courseRef = firestore.collection(COLLECTIONS.courses).doc(courseId);
+    const existing = await courseRef.get();
+    if (!existing.exists) {
+      res.status(404).json({ error: 'Course not found.' });
+      return;
+    }
+
+    const { title, track, description, ceCredits, certificateConfig } = req.body ?? {};
+    if (typeof title !== 'string' || typeof track !== 'string' || typeof description !== 'string') {
+      res.status(400).json({ error: 'Invalid course update payload.' });
+      return;
+    }
+
+    const safeCertConfig: CertificateConfig = {
+      title: String(certificateConfig?.title || 'Certificate of Clinical Mastery').slice(0, 100),
+      subtitle: String(certificateConfig?.subtitle || title.trim()).slice(0, 120),
+      signatoryName: String(certificateConfig?.signatoryName || 'Dr. Nadia Al-Mansoor, PhD, RD').slice(0, 80),
+      signatoryTitle: String(certificateConfig?.signatoryTitle || 'Clinical Curriculum Director · NuEra Academy').slice(
+        0,
+        100
+      ),
+      accreditationCode: String(certificateConfig?.accreditationCode || 'NUERA-CEU-2026').slice(0, 40),
+      accentColor: /^#[0-9A-Fa-f]{6}$/.test(certificateConfig?.accentColor) ? certificateConfig.accentColor : '#007B8A',
+      sealText: String(certificateConfig?.sealText || 'NUERA CERTIFIED').slice(0, 40),
+      templateStyle: ['clinical-classic', 'modern-ribbon', 'executive-dark'].includes(certificateConfig?.templateStyle)
+        ? certificateConfig.templateStyle
+        : 'clinical-classic',
+    };
+
+    await courseRef.update({
+      title: title.trim().slice(0, 140),
+      track: track.trim().slice(0, 80),
+      description: description.trim().slice(0, 1000),
+      ceCredits: Number(ceCredits) > 0 ? Number(ceCredits) : 2.0,
+      certificateConfig: safeCertConfig,
+    });
+
+    res.json({ ok: true });
+  })
+);
+
+app.post(
+  '/api/admin/courses/:courseId/modules',
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const { courseId } = req.params;
+    const courseSnap = await firestore.collection(COLLECTIONS.courses).doc(courseId).get();
+    if (!courseSnap.exists) {
+      res.status(404).json({ error: 'Course not found.' });
+      return;
+    }
+
+    const {
+      title,
+      summary,
+      evidenceNotes,
+      driveVideoId,
+      driveVideoName,
+      driveMaterialId,
+      driveMaterialName,
+      driveMaterialMime,
+      durationMinutes,
+    } = req.body ?? {};
+
+    if (typeof title !== 'string' || title.trim().length < 2) {
+      res.status(400).json({ error: 'Module title is required.' });
+      return;
+    }
+
+    const safeVideoId =
+      typeof driveVideoId === 'string' ? extractDriveFileId(driveVideoId) : '';
+    const safeMatId =
+      typeof driveMaterialId === 'string' ? extractDriveFileId(driveMaterialId) : '';
+
+    const courseModsSnap = await firestore.collection(COLLECTIONS.modules).where('courseId', '==', courseId).get();
+    const maxIdx = courseModsSnap.docs.reduce(
+      (max, d) => Math.max(max, Number((d.data() as { orderIndex?: number }).orderIndex || 0)),
+      0
+    );
+
+    const modId = `mod_${crypto.randomUUID().slice(0, 10)}`;
+    await firestore.collection(COLLECTIONS.modules).doc(modId).set({
+      courseId,
+      orderIndex: maxIdx + 1,
+      title: title.trim().slice(0, 140),
+      summary: String(summary || '').trim().slice(0, 1000),
+      evidenceNotes: String(evidenceNotes || '').trim().slice(0, 2000),
+      driveVideoId: safeVideoId,
+      driveVideoName: String(driveVideoName || '').slice(0, 180),
+      driveMaterialId: safeMatId,
+      driveMaterialName: String(driveMaterialName || '').slice(0, 180),
+      driveMaterialMime: String(driveMaterialMime || '').slice(0, 120),
+      durationMinutes: Math.max(5, Math.min(300, Number(durationMinutes) || 25)),
+    });
+
+    res.status(201).json({ id: modId });
+  })
+);
+
+app.put(
+  '/api/admin/modules/:moduleId',
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const { moduleId } = req.params;
+    const modRef = firestore.collection(COLLECTIONS.modules).doc(moduleId);
+    const existing = await modRef.get();
+    if (!existing.exists) {
+      res.status(404).json({ error: 'Module not found.' });
+      return;
+    }
+
+    const {
+      title,
+      summary,
+      evidenceNotes,
+      driveVideoId,
+      driveVideoName,
+      driveMaterialId,
+      driveMaterialName,
+      driveMaterialMime,
+      durationMinutes,
+      orderIndex,
+    } = req.body ?? {};
+
+    if (typeof title !== 'string' || title.trim().length < 2) {
+      res.status(400).json({ error: 'Module title must be at least 2 characters.' });
+      return;
+    }
+
+    const existingData = existing.data() as { orderIndex?: number };
+    const safeVideoId =
+      typeof driveVideoId === 'string' ? extractDriveFileId(driveVideoId) : '';
+    const safeMatId =
+      typeof driveMaterialId === 'string' ? extractDriveFileId(driveMaterialId) : '';
+    const parsedOrder =
+      typeof orderIndex === 'number' && Number.isFinite(orderIndex) && orderIndex >= 1
+        ? Math.min(200, Math.round(orderIndex))
+        : existingData.orderIndex || 1;
+
+    await modRef.update({
+      orderIndex: parsedOrder,
+      title: title.trim().slice(0, 140),
+      summary: String(summary || '').trim().slice(0, 1000),
+      evidenceNotes: String(evidenceNotes || '').trim().slice(0, 2000),
+      driveVideoId: safeVideoId,
+      driveVideoName: String(driveVideoName || '').slice(0, 180),
+      driveMaterialId: safeMatId,
+      driveMaterialName: String(driveMaterialName || '').slice(0, 180),
+      driveMaterialMime: String(driveMaterialMime || '').slice(0, 120),
+      durationMinutes: Math.max(5, Math.min(300, Number(durationMinutes) || 25)),
+    });
+
+    res.json({ ok: true });
+  })
+);
+
+app.delete(
+  '/api/admin/modules/:moduleId',
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const { moduleId } = req.params;
+    await firestore.collection(COLLECTIONS.modules).doc(moduleId).delete();
+    await Promise.all([
+      deleteCollectionMatches(COLLECTIONS.studentModuleUnlocks, 'moduleId', moduleId),
+      deleteCollectionMatches(COLLECTIONS.moduleCompletions, 'moduleId', moduleId),
+    ]);
+    res.json({ ok: true });
+  })
+);
+
+app.post(
+  '/api/admin/quizzes',
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const { courseId, moduleId, isFinalExam, title, passingScore, questions } = req.body ?? {};
+    if (typeof courseId !== 'string' || typeof title !== 'string' || !Array.isArray(questions) || questions.length === 0) {
+      res.status(400).json({ error: 'Course, title, and at least one question are required.' });
+      return;
+    }
+
+    const sanitizedQuestions = questions.slice(0, 40).map((q: any, idx: number) => ({
+      id: String(q.id || `q_${idx + 1}`),
+      prompt: String(q.prompt || '').trim().slice(0, 500),
+      options: Array.isArray(q.options) ? q.options.slice(0, 6).map((o: any) => String(o).trim().slice(0, 240)) : [],
+      correctIndex: Math.max(0, Number(q.correctIndex) || 0),
+      rationale: String(q.rationale || '').trim().slice(0, 600),
+    }));
+
+    const quizId = `quiz_${crypto.randomUUID().slice(0, 10)}`;
+    await firestore.collection(COLLECTIONS.quizzes).doc(quizId).set({
+      courseId,
+      moduleId: isFinalExam ? null : moduleId || null,
+      isFinalExam: Boolean(isFinalExam),
+      title: title.trim().slice(0, 140),
+      passingScore: Math.max(50, Math.min(100, Number(passingScore) || 80)),
+      questions: sanitizedQuestions,
+    });
+
+    res.status(201).json({ id: quizId });
+  })
+);
+
+app.delete(
+  '/api/admin/quizzes/:quizId',
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const { quizId } = req.params;
+    await firestore.collection(COLLECTIONS.quizzes).doc(quizId).delete();
+    await deleteCollectionMatches(COLLECTIONS.quizAttempts, 'quizId', quizId);
+    res.json({ ok: true });
+  })
+);
+
+app.get(
+  '/api/admin/overview',
+  requireAdmin,
+  asyncHandler(async (_req, res) => {
+    const [studentsCountSnap, coursesCountSnap, certsCountSnap, attemptsSnap, recentCertsSnap, studentsSnap, coursesSnap] =
+      await Promise.all([
+        firestore.collection(COLLECTIONS.students).count().get(),
+        firestore.collection(COLLECTIONS.courses).count().get(),
+        firestore.collection(COLLECTIONS.certificates).count().get(),
+        firestore.collection(COLLECTIONS.quizAttempts).limit(500).get(),
+        firestore.collection(COLLECTIONS.certificates).orderBy('issuedAt', 'desc').limit(20).get(),
+        firestore.collection(COLLECTIONS.students).limit(200).get(),
+        firestore.collection(COLLECTIONS.courses).limit(100).get(),
+      ]);
+
+    const attempts = attemptsSnap.docs.map((d) => d.data() as { score: number; passed: boolean });
+    const avgScore = attempts.length > 0 ? Math.round(attempts.reduce((a, b) => a + b.score, 0) / attempts.length) : 0;
+
+    const studentMap = new Map<string, { fullName: string; phone: string }>();
+    for (const sDoc of studentsSnap.docs) {
+      const s = sDoc.data() as { fullName: string; phone: string };
+      studentMap.set(sDoc.id, { fullName: s.fullName, phone: s.phone });
+    }
+
+    const courseMap = new Map<string, string>();
+    for (const cDoc of coursesSnap.docs) {
+      courseMap.set(cDoc.id, String((cDoc.data() as { title: string }).title || ''));
+    }
+
+    const recentCerts = recentCertsSnap.docs.map((cDoc) => {
+      const cert = cDoc.data() as {
+        verificationCode: string;
+        score: number;
+        issuedAt: string;
+        studentId: string;
+        courseId: string;
+      };
+      const st = studentMap.get(cert.studentId);
+      return {
+        id: cDoc.id,
+        verification_code: cert.verificationCode,
+        score: cert.score,
+        issued_at: cert.issuedAt,
+        student_name: st?.fullName || 'Practitioner',
+        student_phone: st?.phone || '',
+        course_title: courseMap.get(cert.courseId) || 'Clinical Track',
+      };
+    });
+
+    res.json({
+      metrics: {
+        studentsCount: studentsCountSnap.data().count,
+        coursesCount: coursesCountSnap.data().count,
+        certsCount: certsCountSnap.data().count,
+        avgScore,
+        totalAttempts: attempts.length,
+      },
+      recentCerts,
+    });
+  })
+);
+
+// ==========================================
+// STUDENT PORTAL, QUIZZES & CERTIFICATES
+// ==========================================
+
+app.get(
+  '/api/student/dashboard',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    await seedInitialCurriculum().catch(() => {});
+    const ctx = req.sessionCtx!;
+    const isAdminPreview = ctx.role === 'admin';
+
+    const [coursesSnap, modulesSnap, quizzesSnap] = await Promise.all([
+      firestore.collection(COLLECTIONS.courses).where('isPublished', '==', true).limit(100).get(),
+      firestore.collection(COLLECTIONS.modules).orderBy('orderIndex', 'asc').get(),
+      firestore.collection(COLLECTIONS.quizzes).get(),
+    ]);
+
+    const courses = coursesSnap.docs
+      .map<Record<string, any> & { id: string }>((d) => ({ ...(d.data() as Record<string, any>), id: d.id }))
+      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+    const modules: Array<Record<string, any> & { id: string }> = modulesSnap.docs.map((d) => ({
+      ...(d.data() as Record<string, any>),
+      id: d.id,
+    }));
+    const quizzes: Array<Record<string, any> & { id: string }> = quizzesSnap.docs.map((d) => ({
+      ...(d.data() as Record<string, any>),
+      id: d.id,
+    }));
+
+    const unlockSet = new Set<string>();
+    const completedSet = new Set<string>();
+    let attempts: Array<{ quizId: string; score: number; passed: boolean; submittedAt: string }> = [];
+    let certificates: Array<Record<string, any> & { id: string }> = [];
+
+    if (!isAdminPreview) {
+      const [unlocksSnap, completionsSnap, attemptsSnap, certsSnap] = await Promise.all([
+        firestore.collection(COLLECTIONS.studentModuleUnlocks).where('studentId', '==', ctx.userId).get(),
+        firestore.collection(COLLECTIONS.moduleCompletions).where('studentId', '==', ctx.userId).get(),
+        firestore.collection(COLLECTIONS.quizAttempts).where('studentId', '==', ctx.userId).get(),
+        firestore.collection(COLLECTIONS.certificates).where('studentId', '==', ctx.userId).get(),
+      ]);
+
+      for (const u of unlocksSnap.docs) unlockSet.add((u.data() as { moduleId: string }).moduleId);
+      for (const c of completionsSnap.docs) completedSet.add((c.data() as { moduleId: string }).moduleId);
+      attempts = attemptsSnap.docs
+        .map((a) => a.data() as { quizId: string; score: number; passed: boolean; submittedAt: string })
+        .sort((a, b) => b.submittedAt.localeCompare(a.submittedAt));
+      certificates = certsSnap.docs
+        .map<Record<string, any> & { id: string }>((c) => ({ ...(c.data() as Record<string, any>), id: c.id }))
+        .sort((a, b) => String(b.issuedAt || '').localeCompare(String(a.issuedAt || '')));
+    }
+
+    const courseById = new Map(courses.map((c) => [c.id, c]));
+
+    const hydratedCourses = courses.map((course) => {
+      const courseModules = modules.filter((m) => m.courseId === course.id);
+      const unlockedCount = isAdminPreview
+        ? courseModules.length
+        : courseModules.filter((m) => unlockSet.has(m.id)).length;
+      const completedCount = isAdminPreview ? 0 : courseModules.filter((m) => completedSet.has(m.id)).length;
+      const allModulesUnlocked = courseModules.length > 0 && unlockedCount === courseModules.length;
+
+      const safeModules = courseModules.map((m) => {
+        const unlocked = isAdminPreview || unlockSet.has(m.id);
+        if (!unlocked) {
+          return {
+            id: m.id,
+            courseId: m.courseId,
+            orderIndex: m.orderIndex,
+            title: m.title,
+            durationMinutes: m.durationMinutes,
+            locked: true,
+            completed: false,
+          };
+        }
+        return {
+          id: m.id,
+          courseId: m.courseId,
+          orderIndex: m.orderIndex,
+          title: m.title,
+          summary: m.summary || '',
+          evidenceNotes: m.evidenceNotes || '',
+          hasVideo: Boolean(m.driveVideoId),
+          driveVideoId: m.driveVideoId || '',
+          driveVideoName: m.driveVideoName || '',
+          hasMaterial: Boolean(m.driveMaterialId),
+          driveMaterialId: m.driveMaterialId || '',
+          driveMaterialName: m.driveMaterialName || '',
+          driveMaterialMime: m.driveMaterialMime || '',
+          durationMinutes: m.durationMinutes,
+          locked: false,
+          completed: completedSet.has(m.id),
+        };
+      });
+
+      const courseQuizzes = quizzes
+        .filter((q) => q.courseId === course.id)
+        .map((q) => {
+          const isFinal = Boolean(q.isFinalExam);
+          const quizUnlocked =
+            isAdminPreview || (isFinal ? allModulesUnlocked : Boolean(q.moduleId && unlockSet.has(q.moduleId)));
+          const attempt = attempts.find((a) => a.quizId === q.id);
+          const bestAttempt = attempts.filter((a) => a.quizId === q.id).sort((a, b) => b.score - a.score)[0];
+          const rawQuestions = Array.isArray(q.questions) ? q.questions : [];
+
+          if (!quizUnlocked) {
+            return {
+              id: q.id,
+              courseId: q.courseId,
+              moduleId: q.moduleId ?? null,
+              isFinalExam: isFinal,
+              title: q.title,
+              passingScore: q.passingScore,
+              locked: true,
+              questionCount: rawQuestions.length,
+              questions: [],
+              bestScore: null,
+              passed: false,
+            };
+          }
+
+          const parsedQuestions = rawQuestions.map((item: any) => ({
+            id: item.id,
+            prompt: item.prompt,
+            options: item.options,
+          }));
+
+          return {
+            id: q.id,
+            courseId: q.courseId,
+            moduleId: q.moduleId ?? null,
+            isFinalExam: isFinal,
+            title: q.title,
+            passingScore: q.passingScore,
+            locked: false,
+            questionCount: parsedQuestions.length,
+            questions: parsedQuestions,
+            bestScore: bestAttempt ? bestAttempt.score : null,
+            passed: Boolean(attempt && attempts.some((a) => a.quizId === q.id && a.passed)),
+          };
+        });
+
+      return {
+        id: course.id,
+        title: course.title,
+        track: course.track,
+        description: course.description,
+        ceCredits: course.ceCredits,
+        coverImage: course.coverImage,
+        certificateConfig: course.certificateConfig,
+        totalModules: courseModules.length,
+        unlockedModules: unlockedCount,
+        completedModules: completedCount,
+        modules: safeModules,
+        quizzes: courseQuizzes,
+      };
+    });
+
+    res.json({
+      courses: hydratedCourses,
+      certificates: certificates.map((cert) => {
+        const course = courseById.get(cert.courseId);
+        return {
+          id: cert.id,
+          verificationCode: cert.verificationCode,
+          courseId: cert.courseId,
+          courseTitle: course?.title || 'Clinical Course',
+          track: course?.track || 'Clinical & Medical Nutrition',
+          ceCredits: course?.ceCredits || 0,
+          score: cert.score,
+          issuedAt: cert.issuedAt,
+          studentName: ctx.fullName,
+          studentUsername: ctx.username,
+          credentialTier: ctx.credentialTier,
+          certificateConfig: course?.certificateConfig || {},
+        };
+      }),
+    });
+  })
+);
+
+app.post(
+  '/api/student/modules/:moduleId/complete',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const ctx = req.sessionCtx!;
+    const { moduleId } = req.params;
+    if (ctx.role === 'admin') {
+      res.json({ ok: true });
+      return;
+    }
+
+    const unlockSnap = await firestore
+      .collection(COLLECTIONS.studentModuleUnlocks)
+      .doc(`${ctx.userId}_${moduleId}`)
+      .get();
+    if (!unlockSnap.exists) {
+      res.status(403).json({ error: 'This module has not been unlocked for your subscription.' });
+      return;
+    }
+
+    const compRef = firestore.collection(COLLECTIONS.moduleCompletions).doc(`${ctx.userId}_${moduleId}`);
+    const compSnap = await compRef.get();
+    if (!compSnap.exists) {
+      await compRef.set({
+        studentId: ctx.userId,
+        moduleId,
+        completedAt: new Date().toISOString(),
+      });
+    }
+    res.json({ ok: true });
+  })
+);
+
+app.post(
+  '/api/student/quizzes/:quizId/submit',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const ctx = req.sessionCtx!;
+    const { quizId } = req.params;
+    const { answers } = req.body ?? {};
+
+    const quizSnap = await firestore.collection(COLLECTIONS.quizzes).doc(quizId).get();
+    if (!quizSnap.exists) {
+      res.status(404).json({ error: 'Assessment not found.' });
+      return;
+    }
+    const quiz = quizSnap.data() as {
+      courseId: string;
+      moduleId: string | null;
+      isFinalExam: boolean;
+      passingScore: number;
+      questions: Array<{
+        id: string;
+        prompt: string;
+        options: string[];
+        correctIndex: number;
+        rationale: string;
+      }>;
+    };
+
+    if (ctx.role === 'student') {
+      if (quiz.isFinalExam) {
+        const [courseModsSnap, unlockedSnap] = await Promise.all([
+          firestore.collection(COLLECTIONS.modules).where('courseId', '==', quiz.courseId).get(),
+          firestore.collection(COLLECTIONS.studentModuleUnlocks).where('studentId', '==', ctx.userId).get(),
+        ]);
+        const unlockSet = new Set(unlockedSnap.docs.map((u) => (u.data() as { moduleId: string }).moduleId));
+        if (courseModsSnap.empty || !courseModsSnap.docs.every((m) => unlockSet.has(m.id))) {
+          res.status(403).json({ error: 'All course modules must be unlocked to take the final exam.' });
+          return;
+        }
+      } else if (quiz.moduleId) {
+        const unlockSnap = await firestore
+          .collection(COLLECTIONS.studentModuleUnlocks)
+          .doc(`${ctx.userId}_${quiz.moduleId}`)
+          .get();
+        if (!unlockSnap.exists) {
+          res.status(403).json({ error: 'Module is locked.' });
+          return;
+        }
+      }
+    }
+
+    const questions = Array.isArray(quiz.questions) ? quiz.questions : [];
+    const submittedMap = answers && typeof answers === 'object' ? (answers as Record<string, unknown>) : {};
+    let correctCount = 0;
+    const feedback = questions.map((q) => {
+      const selected = Number(submittedMap[q.id]);
+      const isCorrect = selected === q.correctIndex;
+      if (isCorrect) correctCount += 1;
+      return {
+        questionId: q.id,
+        selectedIndex: Number.isFinite(selected) ? selected : -1,
+        correctIndex: q.correctIndex,
+        isCorrect,
+        rationale: q.rationale,
+      };
+    });
+
+    const score = questions.length > 0 ? Math.round((correctCount / questions.length) * 100) : 0;
+    const passed = score >= quiz.passingScore;
+
+    let issuedCertificate: Record<string, any> | null = null;
+    if (ctx.role === 'student') {
+      const nowIso = new Date().toISOString();
+      const attemptId = `att_${crypto.randomUUID().slice(0, 10)}`;
+      await firestore.collection(COLLECTIONS.quizAttempts).doc(attemptId).set({
+        studentId: ctx.userId,
+        quizId,
+        courseId: quiz.courseId,
+        score,
+        passed,
+        answers: submittedMap,
+        submittedAt: nowIso,
+      });
+
+      if (passed && quiz.isFinalExam) {
+        const existingCertSnap = await firestore
+          .collection(COLLECTIONS.certificates)
+          .where('studentId', '==', ctx.userId)
+          .where('courseId', '==', quiz.courseId)
+          .limit(1)
+          .get();
+
+        if (existingCertSnap.empty) {
+          const certId = `cert_${crypto.randomUUID().slice(0, 10)}`;
+          const code = generateCertificateCode();
+          await firestore.collection(COLLECTIONS.certificates).doc(certId).set({
+            verificationCode: code,
+            studentId: ctx.userId,
+            courseId: quiz.courseId,
+            score,
+            issuedAt: nowIso,
+          });
+          issuedCertificate = { id: certId, verificationCode: code, score, issuedAt: nowIso };
+        } else {
+          const existingCert = existingCertSnap.docs[0];
+          const certData = existingCert.data() as { verificationCode: string; score: number; issuedAt: string };
+          issuedCertificate = {
+            id: existingCert.id,
+            verificationCode: certData.verificationCode,
+            score: certData.score,
+            issuedAt: certData.issuedAt,
+          };
+        }
+      }
+    }
+
+    res.json({
+      score,
+      passed,
+      passingScore: quiz.passingScore,
+      correctCount,
+      totalQuestions: questions.length,
+      feedback,
+      issuedCertificate,
+    });
+  })
+);
+
+app.get(
+  '/api/certificates/verify/:code',
+  asyncHandler(async (req, res) => {
+    const code = String(req.params.code || '').trim().toUpperCase();
+    if (!/^NUERA-[A-F0-9]{6}-[A-F0-9]{6}$/.test(code)) {
+      res.status(400).json({ valid: false, error: 'Invalid verification code format.' });
+      return;
+    }
+
+    const certSnap = await firestore
+      .collection(COLLECTIONS.certificates)
+      .where('verificationCode', '==', code)
+      .limit(1)
+      .get();
+    if (certSnap.empty) {
+      res.status(404).json({ valid: false, error: 'Certificate not found.' });
+      return;
+    }
+
+    const cert = certSnap.docs[0].data() as {
+      verificationCode: string;
+      studentId: string;
+      courseId: string;
+      score: number;
+      issuedAt: string;
+    };
+    const [studentSnap, courseSnap] = await Promise.all([
+      firestore.collection(COLLECTIONS.students).doc(cert.studentId).get(),
+      firestore.collection(COLLECTIONS.courses).doc(cert.courseId).get(),
+    ]);
+
+    const student = studentSnap.data() as { fullName?: string; credentialTier?: string } | undefined;
+    const course = courseSnap.data() as { title?: string; track?: string; ceCredits?: number } | undefined;
+
+    res.json({
+      valid: true,
+      certificate: {
+        verificationCode: cert.verificationCode,
+        holderName: student?.fullName || 'Verified Practitioner',
+        credentialTier: student?.credentialTier || 'Clinical Nutritionist',
+        courseTitle: course?.title || 'Clinical Course',
+        track: course?.track || 'Clinical Nutrition',
+        ceCredits: course?.ceCredits || 0,
+        score: cert.score,
+        issuedAt: cert.issuedAt,
+      },
+    });
+  })
+);
+
+// ==========================================
+// GOOGLE DRIVE MEDIA TICKET & STREAM PROXY
+// ==========================================
+
+function signMediaTicket(payload: { userId: string; fileId: string; kind: string; exp: number }): string {
+  const data = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const sig = crypto.createHmac('sha256', MEDIA_SIGNING_KEY).update(data).digest('base64url');
+  return `${data}.${sig}`;
+}
+
+function verifyMediaTicket(ticket: string): { userId: string; fileId: string; kind: string; exp: number } | null {
+  const parts = ticket.split('.');
+  if (parts.length !== 2) return null;
+  const [data, sig] = parts;
+  const expected = crypto.createHmac('sha256', MEDIA_SIGNING_KEY).update(data).digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  const parsed = JSON.parse(Buffer.from(data, 'base64url').toString('utf8'));
+  if (!parsed || typeof parsed.exp !== 'number' || parsed.exp < Date.now()) return null;
+  return parsed;
+}
+
+app.get(
+  '/api/drive/ticket/:moduleId/:kind',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const ctx = req.sessionCtx!;
+    const { moduleId, kind } = req.params;
+    if (kind !== 'video' && kind !== 'material') {
+      res.status(400).json({ error: 'Invalid media kind.' });
+      return;
+    }
+
+    const modSnap = await firestore.collection(COLLECTIONS.modules).doc(moduleId).get();
+    if (!modSnap.exists) {
+      res.status(404).json({ error: 'Module not found.' });
+      return;
+    }
+    const mod = modSnap.data() as {
+      driveVideoId?: string;
+      driveMaterialId?: string;
+      driveMaterialMime?: string;
+    };
+
+    if (ctx.role === 'student') {
+      const unlockSnap = await firestore
+        .collection(COLLECTIONS.studentModuleUnlocks)
+        .doc(`${ctx.userId}_${moduleId}`)
+        .get();
+      if (!unlockSnap.exists) {
+        res.status(403).json({ error: 'Module is locked for your account.' });
+        return;
+      }
+    }
+
+    const fileId = kind === 'video' ? mod.driveVideoId || '' : mod.driveMaterialId || '';
+    if (!fileId || !isValidDriveFileId(fileId)) {
+      res.json({ mode: 'interactive-clinical-stream', fileId: null });
+      return;
+    }
+
+    const driveTokenAvailable = Boolean(
+      activeAdminDriveAccessToken && Date.now() - activeAdminDriveUpdatedAt < 55 * 60 * 1000
+    );
+
+    const ticket = signMediaTicket({
+      userId: ctx.userId,
+      fileId,
+      kind,
+      exp: Date.now() + 5 * 60 * 1000,
+    });
+
+    res.json({
+      mode: driveTokenAvailable ? 'drive-api-stream' : 'drive-embed-fallback',
+      streamUrl: `/api/drive/stream/${encodeURIComponent(fileId)}?ticket=${encodeURIComponent(ticket)}`,
+      previewUrl: `https://drive.google.com/file/d/${encodeURIComponent(fileId)}/preview`,
+      fileId,
+      mimeType: mod.driveMaterialMime || (kind === 'video' ? 'video/mp4' : 'application/pdf'),
+    });
+  })
+);
+
+app.get('/api/drive/stream/:fileId', async (req: Request, res: Response) => {
+  try {
+    const { fileId } = req.params;
+    const ticket = typeof req.query.ticket === 'string' ? req.query.ticket : '';
+    if (!isValidDriveFileId(fileId) || !ticket) {
+      res.status(401).json({ error: 'Unauthorized media request.' });
+      return;
+    }
+
+    const parsed = verifyMediaTicket(ticket);
+    if (!parsed || parsed.fileId !== fileId) {
+      res.status(403).json({ error: 'Invalid or expired media ticket.' });
+      return;
+    }
+
+    if (!activeAdminDriveAccessToken) {
+      res.status(503).json({ error: 'Admin Google Drive OAuth session is not connected.' });
+      return;
+    }
+
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${activeAdminDriveAccessToken}`,
+    };
+    if (typeof req.headers.range === 'string') {
+      headers.Range = req.headers.range;
+    }
+
+    // Strict allowlisted Google Drive API endpoint (prevents SSRF)
+    const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
+    const upstream = await fetch(driveUrl, { headers });
+
+    if (!upstream.ok && upstream.status !== 206) {
+      res.status(upstream.status).json({ error: 'Unable to fetch media stream from Google Drive.' });
+      return;
+    }
+
+    res.status(upstream.status);
+    res.setHeader('Content-Disposition', 'inline');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    const copyHeaders = ['content-type', 'content-length', 'content-range', 'accept-ranges'];
+    for (const h of copyHeaders) {
+      const val = upstream.headers.get(h);
+      if (val) res.setHeader(h, val);
+    }
+
+    if (!upstream.body) {
+      res.end();
+      return;
+    }
+
+    const reader = upstream.body.getReader();
+    req.on('close', () => {
+      reader.cancel().catch(() => {});
+    });
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      res.write(Buffer.from(value));
+    }
+    res.end();
+  } catch (err) {
+    console.error('Drive stream error:', err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Media streaming error.' });
+    }
+  }
+});
+
+// ==========================================
+// COMMUNITY FORUM ROUTES
+// ==========================================
+
+app.get(
+  '/api/forum/posts',
+  requireAuth,
+  asyncHandler(async (_req, res) => {
+    const [postsSnap, repliesSnap] = await Promise.all([
+      firestore.collection(COLLECTIONS.forumPosts).orderBy('createdAt', 'desc').limit(60).get(),
+      firestore.collection(COLLECTIONS.forumReplies).orderBy('createdAt', 'asc').limit(300).get(),
+    ]);
+
+    const replies: Array<Record<string, any> & { id: string }> = repliesSnap.docs.map((rDoc) => ({
+      ...(rDoc.data() as Record<string, any>),
+      id: rDoc.id,
+    }));
+
+    const posts = postsSnap.docs
+      .map<Record<string, any> & { id: string }>((pDoc) => ({
+        ...(pDoc.data() as Record<string, any>),
+        id: pDoc.id,
+      }))
+      .sort((a, b) => {
+        const pinDiff = Number(Boolean(b.isPinned)) - Number(Boolean(a.isPinned));
+        if (pinDiff !== 0) return pinDiff;
+        return String(b.createdAt || '').localeCompare(String(a.createdAt || ''));
+      });
+
+    res.json({
+      posts: posts.map((p) => ({
+        id: p.id,
+        authorId: p.authorId,
+        authorName: p.authorName,
+        authorRole: p.authorRole,
+        authorCredential: p.authorCredential,
+        category: p.category,
+        title: p.title,
+        body: p.body,
+        isPinned: Boolean(p.isPinned),
+        createdAt: p.createdAt,
+        replies: replies
+          .filter((r) => r.postId === p.id)
+          .map((r) => ({
+            id: r.id,
+            postId: r.postId,
+            authorId: r.authorId,
+            authorName: r.authorName,
+            authorRole: r.authorRole,
+            authorCredential: r.authorCredential,
+            body: r.body,
+            createdAt: r.createdAt,
+          })),
+      })),
+    });
+  })
+);
+
+app.post(
+  '/api/forum/posts',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const ctx = req.sessionCtx!;
+    const { category, title, body, isPinned } = req.body ?? {};
+    if (typeof title !== 'string' || typeof body !== 'string' || title.trim().length < 4 || body.trim().length < 8) {
+      res.status(400).json({ error: 'Post title and detailed clinical question or insight are required.' });
+      return;
+    }
+
+    const allowedCategories = ['Clinical Case Study', 'Evidence & Research', 'Dietary Protocols', 'Certification Q&A'];
+    const safeCat = allowedCategories.includes(category) ? category : 'Clinical Case Study';
+    const pinned = ctx.role === 'admin' && isPinned === true;
+
+    const id = `post_${crypto.randomUUID().slice(0, 10)}`;
+    const nowIso = new Date().toISOString();
+    await firestore.collection(COLLECTIONS.forumPosts).doc(id).set({
+      authorId: ctx.userId,
+      authorName: ctx.fullName,
+      authorRole: ctx.role,
+      authorCredential: ctx.credentialTier,
+      category: safeCat,
+      title: title.trim().slice(0, 160),
+      body: body.trim().slice(0, 3000),
+      isPinned: pinned,
+      createdAt: nowIso,
+    });
+
+    res.status(201).json({ id });
+  })
+);
+
+app.post(
+  '/api/forum/posts/:postId/replies',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const ctx = req.sessionCtx!;
+    const { postId } = req.params;
+    const { body } = req.body ?? {};
+    if (typeof body !== 'string' || body.trim().length < 2) {
+      res.status(400).json({ error: 'Reply text is required.' });
+      return;
+    }
+
+    const postSnap = await firestore.collection(COLLECTIONS.forumPosts).doc(postId).get();
+    if (!postSnap.exists) {
+      res.status(404).json({ error: 'Discussion thread not found.' });
+      return;
+    }
+
+    const id = `rep_${crypto.randomUUID().slice(0, 10)}`;
+    await firestore.collection(COLLECTIONS.forumReplies).doc(id).set({
+      postId,
+      authorId: ctx.userId,
+      authorName: ctx.fullName,
+      authorRole: ctx.role,
+      authorCredential: ctx.credentialTier,
+      body: body.trim().slice(0, 2000),
+      createdAt: new Date().toISOString(),
+    });
+
+    res.status(201).json({ id });
+  })
+);
+
+app.delete(
+  '/api/forum/posts/:postId',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const ctx = req.sessionCtx!;
+    const { postId } = req.params;
+    const postRef = firestore.collection(COLLECTIONS.forumPosts).doc(postId);
+    const postSnap = await postRef.get();
+    if (!postSnap.exists) {
+      res.status(404).json({ error: 'Post not found.' });
+      return;
+    }
+    const post = postSnap.data() as { authorId: string };
+    if (ctx.role !== 'admin' && post.authorId !== ctx.userId) {
+      res.status(403).json({ error: 'You may only delete your own forum posts.' });
+      return;
+    }
+    await postRef.delete();
+    await deleteCollectionMatches(COLLECTIONS.forumReplies, 'postId', postId);
+    res.json({ ok: true });
+  })
+);
+
+// Centralized API error middleware (catches Firestore IAM/permission errors cleanly)
+app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  console.error('API error:', err);
+  if (isFirestorePermissionError(err)) {
+    res.status(503).json({
+      error:
+        'Firestore access denied for the server service account. Grant Cloud Datastore User to the preview service account in Google Cloud IAM.',
+    });
+    return;
+  }
+  res.status(500).json({ error: 'Database or server error occurred.' });
+});
+
+// ==========================================
+// VITE DEV MIDDLEWARE / PRODUCTION STATIC
+// ==========================================
+
+async function startServer() {
+  seedInitialCurriculum().catch((err) => {
+    console.warn('Firestore initial curriculum seed deferred:', err instanceof Error ? err.message : String(err));
+  });
+
+  const port = Number(process.env.PORT) || 3000;
+  const httpServer = http.createServer(app);
+
+  if (process.env.NODE_ENV !== 'production') {
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        hmr: hmrDisabled ? false : { server: httpServer },
+      },
+      appType: 'spa',
+    });
+    app.use('/@vite/client', async (_req: Request, res: Response, next: NextFunction) => {
+      try {
+        const result = await vite.transformRequest('/@vite/client');
+        if (result) {
+          const code = result.code
+            .replace('transport.connect(createHMRHandler(handleMessage));', '/* HMR WebSocket disabled in preview */')
+            .replace('else throw new SendBeforeConnectError("send was called before connect");', 'else return;')
+            .replace('else throw new SendBeforeConnectError("invoke was called before connect");', 'else return;');
+          res.status(200).type('application/javascript').send(code);
+          return;
+        }
+      } catch {
+        // Fallback to standard Vite middleware
+      }
+      next();
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  httpServer.listen(port, '0.0.0.0', () => {
+    console.log(`NuEra Clinical Nutrition Academy listening on http://0.0.0.0:${port}`);
+  });
+}
+
+startServer();

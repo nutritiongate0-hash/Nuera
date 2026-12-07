@@ -1,0 +1,255 @@
+{
+  "entities": {
+    "AdminAuth": {
+      "title": "AdminAuth",
+      "description": "Server-managed administrator authentication record",
+      "type": "object",
+      "properties": {
+        "username": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "passwordHash": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["username", "fullName", "email", "passwordHash", "createdAt"]
+    },
+    "ServerConfig": {
+      "title": "ServerConfig",
+      "description": "Server-only configuration and credential encryption key vault",
+      "type": "object",
+      "properties": {
+        "value": { "type": "string", "maxLength": 512 }
+      },
+      "required": ["value"]
+    },
+    "AdminRole": {
+      "title": "AdminRole",
+      "description": "Firebase UID lookup document for verified academy administrators",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["email", "createdAt"]
+    },
+    "Student": {
+      "title": "Student",
+      "description": "Enrolled practitioner student account with phone username, optional Gmail, and hashed/encrypted credentials",
+      "type": "object",
+      "properties": {
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "phone": { "type": "string", "minLength": 7, "maxLength": 24 },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "credentialTier": { "type": "string", "maxLength": 80 },
+        "passwordHash": { "type": "string", "maxLength": 300 },
+        "passwordEncrypted": { "type": "string", "maxLength": 512 },
+        "status": { "type": "string", "enum": ["active", "suspended"] },
+        "createdAt": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["fullName", "phone", "credentialTier", "passwordHash", "status", "createdAt"]
+    },
+    "Session": {
+      "title": "Session",
+      "description": "Hashed bearer session token with role and expiration",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "role": { "type": "string", "enum": ["admin", "student"] },
+        "email": { "type": "string", "maxLength": 160 },
+        "expiresAt": { "type": "number" },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["userId", "role", "expiresAt", "createdAt"]
+    },
+    "Course": {
+      "title": "Course",
+      "description": "Accredited clinical nutrition curriculum course",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 3, "maxLength": 140 },
+        "track": { "type": "string", "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "ceCredits": { "type": "number" },
+        "coverImage": { "type": "string", "maxLength": 300 },
+        "certificateConfig": { "type": "object" },
+        "isPublished": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["title", "track", "description", "ceCredits", "coverImage", "certificateConfig", "isPublished", "createdAt"]
+    },
+    "Module": {
+      "title": "Module",
+      "description": "Course lecture module referencing Google Drive media and evidence citations",
+      "type": "object",
+      "properties": {
+        "courseId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "orderIndex": { "type": "number" },
+        "title": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "summary": { "type": "string", "maxLength": 1000 },
+        "evidenceNotes": { "type": "string", "maxLength": 2000 },
+        "driveVideoId": { "type": "string", "maxLength": 120 },
+        "driveVideoName": { "type": "string", "maxLength": 180 },
+        "driveMaterialId": { "type": "string", "maxLength": 120 },
+        "driveMaterialName": { "type": "string", "maxLength": 180 },
+        "driveMaterialMime": { "type": "string", "maxLength": 120 },
+        "durationMinutes": { "type": "number" }
+      },
+      "required": ["courseId", "orderIndex", "title", "durationMinutes"]
+    },
+    "StudentModuleUnlock": {
+      "title": "StudentModuleUnlock",
+      "description": "Explicit per-student module unlock entitlement",
+      "type": "object",
+      "properties": {
+        "studentId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "moduleId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "unlockedBy": { "type": "string", "maxLength": 128 },
+        "unlockedAt": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["studentId", "moduleId", "unlockedBy", "unlockedAt"]
+    },
+    "ModuleCompletion": {
+      "title": "ModuleCompletion",
+      "description": "Student completion record for a course module",
+      "type": "object",
+      "properties": {
+        "studentId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "moduleId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "completedAt": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["studentId", "moduleId", "completedAt"]
+    },
+    "Quiz": {
+      "title": "Quiz",
+      "description": "Module checkpoint quiz or final certification exam",
+      "type": "object",
+      "properties": {
+        "courseId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "moduleId": { "type": "string", "maxLength": 128 },
+        "isFinalExam": { "type": "boolean" },
+        "title": { "type": "string", "maxLength": 140 },
+        "passingScore": { "type": "number" },
+        "questions": { "type": "array" }
+      },
+      "required": ["courseId", "isFinalExam", "title", "passingScore", "questions"]
+    },
+    "QuizAttempt": {
+      "title": "QuizAttempt",
+      "description": "Student graded assessment submission",
+      "type": "object",
+      "properties": {
+        "studentId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "quizId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "courseId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "score": { "type": "number" },
+        "passed": { "type": "boolean" },
+        "answers": { "type": "object" },
+        "submittedAt": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["studentId", "quizId", "courseId", "score", "passed", "answers", "submittedAt"]
+    },
+    "Certificate": {
+      "title": "Certificate",
+      "description": "Issued verifiable clinical nutrition board certificate",
+      "type": "object",
+      "properties": {
+        "verificationCode": { "type": "string", "pattern": "^NUERA-[A-F0-9]{6}-[A-F0-9]{6}$", "maxLength": 24 },
+        "studentId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "courseId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "score": { "type": "number" },
+        "issuedAt": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["verificationCode", "studentId", "courseId", "score", "issuedAt"]
+    },
+    "ForumPost": {
+      "title": "ForumPost",
+      "description": "Clinical peer community forum discussion thread",
+      "type": "object",
+      "properties": {
+        "authorId": { "type": "string", "maxLength": 128 },
+        "authorName": { "type": "string", "maxLength": 100 },
+        "authorRole": { "type": "string", "enum": ["admin", "student"] },
+        "authorCredential": { "type": "string", "maxLength": 100 },
+        "category": { "type": "string", "maxLength": 64 },
+        "title": { "type": "string", "minLength": 4, "maxLength": 160 },
+        "body": { "type": "string", "minLength": 8, "maxLength": 3000 },
+        "isPinned": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["authorId", "authorName", "authorRole", "authorCredential", "category", "title", "body", "isPinned", "createdAt"]
+    },
+    "ForumReply": {
+      "title": "ForumReply",
+      "description": "Reply to a clinical peer forum post",
+      "type": "object",
+      "properties": {
+        "postId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "authorId": { "type": "string", "maxLength": 128 },
+        "authorName": { "type": "string", "maxLength": 100 },
+        "authorRole": { "type": "string", "enum": ["admin", "student"] },
+        "authorCredential": { "type": "string", "maxLength": 100 },
+        "body": { "type": "string", "minLength": 2, "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["postId", "authorId", "authorName", "authorRole", "authorCredential", "body", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/admin_auth/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminAuth" },
+      "description": "Administrator authentication credentials and TOTP secret"
+    },
+    "/server_config/{configKey}": {
+      "schema": { "$ref": "#/entities/ServerConfig" },
+      "description": "Server-only configuration and encryption vault keys"
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminRole" },
+      "description": "Verified administrator role documents"
+    },
+    "/students/{studentId}": {
+      "schema": { "$ref": "#/entities/Student" },
+      "description": "Enrolled student practitioner accounts"
+    },
+    "/sessions/{tokenHash}": {
+      "schema": { "$ref": "#/entities/Session" },
+      "description": "Active authenticated user sessions"
+    },
+    "/courses/{courseId}": {
+      "schema": { "$ref": "#/entities/Course" },
+      "description": "Published clinical nutrition courses"
+    },
+    "/modules/{moduleId}": {
+      "schema": { "$ref": "#/entities/Module" },
+      "description": "Course curriculum modules with Google Drive media references"
+    },
+    "/student_module_unlocks/{unlockId}": {
+      "schema": { "$ref": "#/entities/StudentModuleUnlock" },
+      "description": "Per-student unlocked module entitlements"
+    },
+    "/module_completions/{completionId}": {
+      "schema": { "$ref": "#/entities/ModuleCompletion" },
+      "description": "Per-student completed module records"
+    },
+    "/quizzes/{quizId}": {
+      "schema": { "$ref": "#/entities/Quiz" },
+      "description": "Module checkpoint quizzes and final exams"
+    },
+    "/quiz_attempts/{attemptId}": {
+      "schema": { "$ref": "#/entities/QuizAttempt" },
+      "description": "Graded student quiz and exam attempts"
+    },
+    "/certificates/{certificateId}": {
+      "schema": { "$ref": "#/entities/Certificate" },
+      "description": "Verifiable issued board certificates"
+    },
+    "/forum_posts/{postId}": {
+      "schema": { "$ref": "#/entities/ForumPost" },
+      "description": "Clinical peer forum threads"
+    },
+    "/forum_replies/{replyId}": {
+      "schema": { "$ref": "#/entities/ForumReply" },
+      "description": "Replies on peer forum threads"
+    }
+  }
+}

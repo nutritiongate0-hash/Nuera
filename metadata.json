@@ -1,0 +1,6 @@
+{
+  "name": "NuEra",
+  "description": "Evidence-based clinical nutrition education, certification tracking, and secure continuing education platform for dietitians and nutritionists.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -22,7 +22,10 @@ interface ProtectedVideoPlayerProps {
   mode: 'drive-api-stream' | 'drive-embed-fallback' | 'interactive-clinical-stream';
   streamUrl?: string;
   previewUrl?: string;
+  authorizedEmail?: string | null;
 }
+
+type FrameAspect = 'landscape' | 'classic' | 'portrait';
 
 export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
   moduleId,
@@ -34,6 +37,7 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
   mode,
   streamUrl,
   previewUrl,
+  authorizedEmail,
 }) => {
   const { t } = useLanguage();
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -45,6 +49,8 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
   const [isPlaying, setIsPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isPseudoFullscreen, setIsPseudoFullscreen] = useState(false);
+  const [frameAspect, setFrameAspect] = useState<FrameAspect>('landscape');
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(180);
   const [tamperDetected, setTamperDetected] = useState(false);
@@ -63,6 +69,16 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
     const timer = window.setInterval(move, 3500);
     return () => window.clearInterval(timer);
   }, []);
+
+  // Lock body scroll during pseudo-fullscreen on mobile
+  useEffect(() => {
+    if (!isPseudoFullscreen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [isPseudoFullscreen]);
 
   // Mount closed Shadow DOM watermark layer & anti-inspect-element integrity watchdog
   useEffect(() => {
@@ -100,15 +116,15 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
         }
         .wm-badge {
           position: absolute;
-          padding: 6px 12px;
+          padding: 5px 10px;
           border-radius: 6px;
           background: rgba(8, 28, 84, 0.56);
           border: 1px solid rgba(255, 255, 255, 0.25);
           color: rgba(255, 255, 255, 0.88);
           font-family: ui-monospace, SFMono-Regular, monospace;
-          font-size: 12px;
+          font-size: 11px;
           font-weight: 700;
-          letter-spacing: 0.04em;
+          letter-spacing: 0.03em;
           text-shadow: 0 1px 3px rgba(0, 0, 0, 0.75);
           transition: top 0.8s cubic-bezier(0.16, 1, 0.3, 1), left 0.8s cubic-bezier(0.16, 1, 0.3, 1);
           white-space: nowrap;
@@ -125,7 +141,7 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
           opacity: 0.14;
           color: #ffffff;
           font-family: ui-monospace, SFMono-Regular, monospace;
-          font-size: 13px;
+          font-size: 12px;
           font-weight: 600;
           pointer-events: none;
         }
@@ -214,6 +230,36 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
     let rafId = 0;
     let simTimer = 0;
 
+    const drawWrappedText = (
+      text: string,
+      x: number,
+      startY: number,
+      maxWidth: number,
+      lineHeight: number,
+      maxLines: number
+    ) => {
+      const words = text.split(' ');
+      let line = '';
+      let y = startY;
+      let linesDrawn = 0;
+      for (const word of words) {
+        const test = line ? `${line} ${word}` : word;
+        if (ctx.measureText(test).width > maxWidth && line) {
+          ctx.fillText(line, x, y);
+          linesDrawn += 1;
+          if (linesDrawn >= maxLines) return y;
+          line = word;
+          y += lineHeight;
+        } else {
+          line = test;
+        }
+      }
+      if (line && linesDrawn < maxLines) {
+        ctx.fillText(line, x, y);
+      }
+      return y;
+    };
+
     const drawFrame = () => {
       const w = canvas.width;
       const h = canvas.height;
@@ -231,9 +277,17 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
 
       const vid = videoRef.current;
       if (mode === 'drive-api-stream' && vid && vid.readyState >= 2) {
-        ctx.drawImage(vid, 0, 0, w, h);
+        ctx.fillStyle = '#020617';
+        ctx.fillRect(0, 0, w, h);
+        const vw = vid.videoWidth || w;
+        const vh = vid.videoHeight || h;
+        const scale = Math.min(w / vw, h / vh);
+        const drawW = vw * scale;
+        const drawH = vh * scale;
+        const dx = (w - drawW) / 2;
+        const dy = (h - drawH) / 2;
+        ctx.drawImage(vid, dx, dy, drawW, drawH);
       } else if (mode === 'interactive-clinical-stream') {
-        // High-craft procedural clinical briefing canvas stream when no Drive video file is attached yet
         const grad = ctx.createLinearGradient(0, 0, w, h);
         grad.addColorStop(0, '#07163E');
         grad.addColorStop(0.55, '#0B2B5C');
@@ -241,7 +295,6 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
         ctx.fillStyle = grad;
         ctx.fillRect(0, 0, w, h);
 
-        // Subtle clinical coordinate grid
         ctx.strokeStyle = 'rgba(255,255,255,0.06)';
         ctx.lineWidth = 1;
         for (let gx = 0; gx < w; gx += 48) {
@@ -257,7 +310,6 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
           ctx.stroke();
         }
 
-        // Animated metabolic biomarker waveform
         const phase = currentTime * 1.4;
         ctx.strokeStyle = '#00E5D4';
         ctx.lineWidth = 2.5;
@@ -265,50 +317,36 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
         for (let x = 48; x < w - 48; x += 6) {
           const norm = (x - 48) / (w - 96);
           const y =
-            h * 0.68 +
-            Math.sin(norm * 10 + phase) * 18 +
-            Math.cos(norm * 22 - phase * 0.7) * 8;
+            h * 0.72 +
+            Math.sin(norm * 10 + phase) * 16 +
+            Math.cos(norm * 22 - phase * 0.7) * 7;
           if (x === 48) ctx.moveTo(x, y);
           else ctx.lineTo(x, y);
         }
         ctx.stroke();
 
-        // Lecture Title & Clinical Slide Framing
-        ctx.fillStyle = 'rgba(0, 229, 212, 0.9)';
-        ctx.font = '600 13px sans-serif';
+        ctx.fillStyle = 'rgba(0, 229, 212, 0.92)';
+        ctx.font = '600 14px sans-serif';
         ctx.textAlign = 'left';
-        ctx.fillText(courseTitle.toUpperCase(), 48, 62);
+        ctx.fillText(courseTitle, 48, 60);
 
         ctx.fillStyle = '#FFFFFF';
         ctx.font = '700 28px sans-serif';
-        const words = moduleTitle.split(' ');
-        let line = '';
-        let ly = 104;
-        for (const word of words) {
-          const test = line ? `${line} ${word}` : word;
-          if (ctx.measureText(test).width > w - 96) {
-            ctx.fillText(line, 48, ly);
-            line = word;
-            ly += 36;
-          } else {
-            line = test;
-          }
-        }
-        if (line) ctx.fillText(line, 48, ly);
+        const titleEndY = drawWrappedText(moduleTitle, 48, 102, w - 96, 36, 3);
 
         ctx.fillStyle = 'rgba(226, 232, 240, 0.85)';
         ctx.font = '400 15px sans-serif';
-        const snippet = (evidenceNotes || 'Evidence-based clinical nutrition briefing').slice(0, 140);
-        ctx.fillText(snippet, 48, ly + 36);
+        const snippet = (evidenceNotes || 'Evidence-based clinical nutrition briefing').slice(0, 180);
+        drawWrappedText(snippet, 48, titleEndY + 34, w - 96, 22, 3);
 
-        ctx.fillStyle = 'rgba(255,255,255,0.6)';
+        ctx.fillStyle = 'rgba(255,255,255,0.62)';
         ctx.font = '500 12px monospace';
-        ctx.fillText('ATTACH GOOGLE DRIVE VIDEO IN ADMIN STUDIO TO STREAM YOUR LECTURE RECORDING', 48, h - 36);
+        ctx.fillText('Attach Google Drive video in Course Studio to stream lecture recording', 48, h - 58);
       }
 
-      // Burn moving student forensic watermark DIRECTLY into the canvas pixel buffer
+      // Burn moving student forensic watermark directly into the canvas pixel buffer
       const px = (watermarkPos.x / 100) * (w - 260) + 18;
-      const py = (watermarkPos.y / 100) * (h - 60) + 28;
+      const py = (watermarkPos.y / 100) * (h - 70) + 28;
       ctx.save();
       ctx.fillStyle = 'rgba(255, 255, 255, 0.24)';
       ctx.font = '700 14px monospace';
@@ -339,8 +377,40 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
     const onFsChange = () => {
       setIsFullscreen(Boolean(document.fullscreenElement));
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsPseudoFullscreen(false);
+        return;
+      }
+
+      const keyLower = (e.key || '').toLowerCase();
+      const code = e.code || '';
+      const isF12 = e.key === 'F12' || e.keyCode === 123 || code === 'F12';
+      const isDevToolsChord =
+        ((e.ctrlKey || e.metaKey) &&
+          (e.shiftKey || e.altKey) &&
+          (keyLower === 'i' ||
+            keyLower === 'j' ||
+            keyLower === 'c' ||
+            keyLower === 'k' ||
+            code === 'KeyI' ||
+            code === 'KeyJ' ||
+            code === 'KeyC' ||
+            code === 'KeyK')) ||
+        ((e.ctrlKey || e.metaKey) &&
+          (keyLower === 'u' || keyLower === 's' || code === 'KeyU' || code === 'KeyS'));
+
+      if (isF12 || isDevToolsChord) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
     document.addEventListener('fullscreenchange', onFsChange);
-    return () => document.removeEventListener('fullscreenchange', onFsChange);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
   }, []);
 
   const togglePlay = async () => {
@@ -379,10 +449,23 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
   };
 
   const toggleFullscreen = async () => {
+    if (isPseudoFullscreen) {
+      setIsPseudoFullscreen(false);
+      return;
+    }
     const el = containerRef.current;
     if (!el) return;
+    const isNarrowMobile = typeof window !== 'undefined' && window.innerWidth < 768;
     if (!document.fullscreenElement) {
-      await el.requestFullscreen?.();
+      if (!isNarrowMobile && typeof el.requestFullscreen === 'function') {
+        try {
+          await el.requestFullscreen();
+          return;
+        } catch {
+          // Fall through to full-viewport mode when native Fullscreen API is unavailable
+        }
+      }
+      setIsPseudoFullscreen(true);
     } else {
       await document.exitFullscreen?.();
     }
@@ -394,6 +477,15 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
     return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   };
 
+  const activeFullscreen = isFullscreen || isPseudoFullscreen;
+
+  const frameAspectClass =
+    frameAspect === 'portrait'
+      ? 'aspect-[3/4] sm:aspect-video max-h-[72dvh] sm:max-h-none mx-auto'
+      : frameAspect === 'classic'
+        ? 'aspect-[4/3] min-h-[250px] sm:min-h-0 sm:aspect-[4/3]'
+        : 'aspect-[16/10] min-h-[235px] sm:min-h-0 sm:aspect-video';
+
   return (
     <div className="space-y-2.5">
       <div
@@ -401,7 +493,13 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
         dir="ltr"
         onContextMenu={(e) => e.preventDefault()}
         onDragStart={(e) => e.preventDefault()}
-        className="relative w-full aspect-video rounded-xl overflow-hidden bg-slate-950 border border-slate-800 select-none"
+        className={
+          isPseudoFullscreen
+            ? 'fixed inset-0 z-[9999] w-full h-[100dvh] overflow-hidden bg-slate-950 select-none'
+            : isFullscreen
+              ? 'relative w-full h-full overflow-hidden bg-slate-950 select-none'
+              : `relative -mx-4 sm:mx-0 w-[calc(100%+2rem)] sm:w-full ${frameAspectClass} rounded-none sm:rounded-xl overflow-hidden bg-slate-950 border-y sm:border border-slate-800 select-none`
+        }
       >
         {/* Mode 1: Direct Drive API Stream via offscreen video -> pixel-composited canvas */}
         {mode === 'drive-api-stream' && streamUrl && (
@@ -424,22 +522,33 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
           />
         )}
 
-        {/* Mode 2: Drive Embed Fallback (with pop-out corner shield) */}
+        {/* Mode 2: Drive Embed Fallback (constrained to container bounds so mobile Safari/Chrome never crop) */}
         {mode === 'drive-embed-fallback' && previewUrl ? (
-          <div className="relative w-full h-full">
+          <div className="absolute inset-0 w-full h-full overflow-hidden bg-slate-950">
             <iframe
               src={previewUrl}
               title={moduleTitle}
-              className="w-full h-full border-0"
+              style={{ width: '100%', height: '100%', maxWidth: '100%', minWidth: 0 }}
+              className="absolute inset-0 w-full h-full border-0 block"
               allow="autoplay; encrypted-media"
               sandbox="allow-scripts allow-same-origin"
             />
             {/* Block the Google Drive top-right pop-out / open-in-new-tab button */}
             <div
-              className="absolute top-0 right-0 w-16 h-16 z-20 cursor-not-allowed"
+              className="absolute top-0 right-0 w-14 h-14 z-20 cursor-not-allowed"
               title={t.popoutDisabledTitle}
               onClick={(e) => e.stopPropagation()}
             />
+            {/* Shield over Drive's inner bottom-right fullscreen icon and route clicks to NuEra's watermarked container fullscreen */}
+            <button
+              type="button"
+              onClick={toggleFullscreen}
+              className="absolute bottom-1.5 right-1.5 z-40 flex items-center justify-center w-10 h-9 rounded-lg bg-slate-900/90 hover:bg-slate-800 text-white border border-white/25 shadow-lg transition cursor-pointer"
+              aria-label={activeFullscreen ? t.exitFullscreenAria : t.enterFullscreenAria}
+              title={activeFullscreen ? t.exitFullscreenAria : t.enterFullscreenAria}
+            >
+              {activeFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+            </button>
           </div>
         ) : (
           <canvas
@@ -447,7 +556,7 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
             width={960}
             height={540}
             onClick={togglePlay}
-            className="w-full h-full object-contain cursor-pointer block"
+            className="absolute inset-0 w-full h-full object-contain cursor-pointer block"
           />
         )}
 
@@ -516,20 +625,63 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
                 type="button"
                 onClick={toggleFullscreen}
                 className="p-2 text-slate-200 hover:text-white shrink-0 cursor-pointer"
-                aria-label={isFullscreen ? t.exitFullscreenAria : t.enterFullscreenAria}
+                aria-label={activeFullscreen ? t.exitFullscreenAria : t.enterFullscreenAria}
               >
-                {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+                {activeFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
               </button>
             </div>
           </div>
         )}
       </div>
 
+      {/* Mobile Frame Fit & Quick Fullscreen Controls */}
+      {!activeFullscreen && mode === 'drive-embed-fallback' && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+          <div className="inline-flex items-center gap-1 p-1 rounded-lg border nuera-glass-subtle">
+            <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 px-2 hidden sm:inline">
+              {t.videoFrameLabel}
+            </span>
+            {(
+              [
+                { id: 'landscape', label: t.frameLandscape },
+                { id: 'classic', label: t.frameClassic },
+                { id: 'portrait', label: t.framePortrait },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setFrameAspect(opt.id)}
+                className={`px-2.5 py-1 min-h-[30px] text-[11px] font-semibold rounded-md transition whitespace-nowrap shrink-0 cursor-pointer ${
+                  frameAspect === opt.id
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            onClick={toggleFullscreen}
+            className="inline-flex items-center gap-1.5 rounded-lg border nuera-glass-subtle px-3 py-1.5 min-h-[34px] text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-white/80 dark:hover:bg-slate-800/80 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Maximize2 className="w-3.5 h-3.5 shrink-0" />
+            <span>{t.fullscreenBtnLabel}</span>
+          </button>
+        </div>
+      )}
+
       {/* Security & Non-Downloadable Notice */}
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 px-1">
         <span className="inline-flex items-center gap-1.5 min-w-0 break-words">
           <ShieldCheck className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
-          <span className="min-w-0 break-words">{t.watermarkNotice(studentFullName, studentUsername)}</span>
+          <span className="min-w-0 break-words">
+            {t.watermarkNotice(studentFullName, studentUsername)}
+            {authorizedEmail ? ` · ${t.restrictedDriveAuthorizedFor(authorizedEmail)}` : ''}
+          </span>
         </span>
         <span className="inline-flex items-center gap-1.5 min-w-0">
           <Lock className="w-3.5 h-3.5 shrink-0" />

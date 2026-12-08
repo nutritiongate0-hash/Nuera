@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { FileText, Film, FolderOpen, RefreshCw, Search, Upload, X } from 'lucide-react';
+import { Eye, FileText, Film, FolderOpen, RefreshCw, Search, Upload, X } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import {
   DriveAuthExpiredError,
@@ -17,7 +17,7 @@ interface DriveBrowserModalProps {
   isOpen: boolean;
   onClose: () => void;
   filterKind: 'video' | 'material';
-  onSelectFile: (file: DriveFileItem) => void;
+  onSelectFile: (file: DriveFileItem, localPreviewUrl?: string) => void;
 }
 
 function formatBytes(sizeStr?: string): string {
@@ -41,6 +41,7 @@ export const DriveBrowserModal: React.FC<DriveBrowserModalProps> = ({
   const [loading, setLoading] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<number>(0);
+  const [previewFile, setPreviewFile] = useState<DriveFileItem | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const loadFiles = async (q = '') => {
@@ -62,6 +63,7 @@ export const DriveBrowserModal: React.FC<DriveBrowserModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     setError(null);
+    setPreviewFile(null);
     const token = getDriveAccessToken();
     setDriveConnected(Boolean(token));
     if (token) {
@@ -94,6 +96,7 @@ export const DriveBrowserModal: React.FC<DriveBrowserModalProps> = ({
     await apiRequest('/api/admin/drive-token', { method: 'DELETE' }).catch(() => {});
     setDriveConnected(false);
     setFiles([]);
+    setPreviewFile(null);
     setError(null);
   };
 
@@ -101,15 +104,18 @@ export const DriveBrowserModal: React.FC<DriveBrowserModalProps> = ({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    const localPreviewUrl =
+      filterKind === 'video' || file.type.startsWith('video/') ? URL.createObjectURL(file) : undefined;
     setUploading(true);
     setUploadProgress(0);
     setError(null);
     try {
       const created = await uploadFileToDrive(file, (pct) => setUploadProgress(pct));
       setFiles((prev) => [created, ...prev]);
-      onSelectFile(created);
+      onSelectFile(created, localPreviewUrl);
       onClose();
     } catch (err: any) {
+      if (localPreviewUrl) URL.revokeObjectURL(localPreviewUrl);
       if (err instanceof DriveAuthExpiredError) {
         setDriveConnected(false);
       }
@@ -164,7 +170,6 @@ export const DriveBrowserModal: React.FC<DriveBrowserModalProps> = ({
             <div className="rounded-xl border nuera-glass-subtle p-6 sm:p-8 text-center space-y-4">
               <p className="text-sm text-slate-700 dark:text-slate-200 max-w-md mx-auto">{t.driveConnectPrompt}</p>
 
-              {/* Official Sign in with Google button style */}
               <button
                 type="button"
                 onClick={handleGoogleConnect}
@@ -241,6 +246,46 @@ export const DriveBrowserModal: React.FC<DriveBrowserModalProps> = ({
                 </div>
               )}
 
+              {previewFile && (
+                <div className="rounded-xl border border-teal-300/80 dark:border-teal-700/80 bg-slate-950 overflow-hidden">
+                  <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 bg-slate-900 border-b border-slate-800">
+                    <p className="text-xs font-semibold text-white truncate">{previewFile.name}</p>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSelectFile(previewFile);
+                          onClose();
+                        }}
+                        className="rounded-lg bg-teal-600 px-3 py-1.5 min-h-[32px] text-xs font-semibold text-white hover:bg-teal-500 cursor-pointer"
+                      >
+                        {t.useThisVideoBtn}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPreviewFile(null)}
+                        className="rounded-lg border border-slate-700 px-2.5 py-1.5 min-h-[32px] text-xs font-semibold text-slate-300 hover:text-white cursor-pointer"
+                      >
+                        {t.closePreviewBtn}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="relative w-full aspect-video bg-slate-950 overflow-hidden">
+                    <iframe
+                      src={`https://drive.google.com/file/d/${encodeURIComponent(previewFile.id)}/preview`}
+                      title={previewFile.name}
+                      style={{ width: '100%', height: '100%', maxWidth: '100%', minWidth: 0 }}
+                      className="absolute inset-0 w-full h-full border-0 block"
+                      allow="autoplay; encrypted-media"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="rounded-lg bg-teal-50/70 dark:bg-teal-950/30 border border-teal-200/80 dark:border-teal-800/70 px-3 py-2 text-[11px] text-teal-900 dark:text-teal-200">
+                {t.driveSharingTip}
+              </div>
+
               {loading ? (
                 <div className="py-10 text-center text-sm text-slate-500">{t.loadingDriveFiles}</div>
               ) : filtered.length === 0 ? (
@@ -249,13 +294,14 @@ export const DriveBrowserModal: React.FC<DriveBrowserModalProps> = ({
                 <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
                   {filtered.map((f) => {
                     const sizeText = formatBytes(f.size);
+                    const isVideo = f.mimeType.startsWith('video/') || /\.(mp4|webm|mov|m4v|mkv|avi)$/i.test(f.name);
                     return (
                       <div
                         key={f.id}
                         className="flex items-center justify-between gap-3 px-4 py-3 hover:bg-slate-50 dark:hover:bg-slate-800/60"
                       >
                         <div className="flex items-center gap-3 min-w-0">
-                          {f.mimeType.startsWith('video/') ? (
+                          {isVideo ? (
                             <Film className="w-4 h-4 text-teal-600 shrink-0" />
                           ) : (
                             <FileText className="w-4 h-4 text-indigo-600 shrink-0" />
@@ -268,16 +314,28 @@ export const DriveBrowserModal: React.FC<DriveBrowserModalProps> = ({
                             </p>
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onSelectFile(f);
-                            onClose();
-                          }}
-                          className="rounded-lg bg-teal-600 px-3 py-1.5 min-h-[36px] text-xs font-semibold text-white hover:bg-teal-500 shrink-0 cursor-pointer"
-                        >
-                          {t.selectBtn}
-                        </button>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {isVideo && (
+                            <button
+                              type="button"
+                              onClick={() => setPreviewFile(f)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1.5 min-h-[36px] text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                            >
+                              <Eye className="w-3.5 h-3.5 shrink-0" />
+                              <span>{t.previewFileBtn}</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onSelectFile(f);
+                              onClose();
+                            }}
+                            className="rounded-lg bg-teal-600 px-3 py-1.5 min-h-[36px] text-xs font-semibold text-white hover:bg-teal-500 shrink-0 cursor-pointer"
+                          >
+                            {t.selectBtn}
+                          </button>
+                        </div>
                       </div>
                     );
                   })}

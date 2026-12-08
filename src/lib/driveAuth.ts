@@ -142,7 +142,7 @@ export async function listDriveFiles(
 export async function uploadFileToDrive(
   file: File,
   onProgress?: (percent: number) => void
-): Promise<DriveFileItem> {
+): Promise<DriveFileItem & { restrictedProtected?: boolean }> {
   if (!cachedDriveToken) {
     throw new DriveAuthExpiredError('Connect Google Drive first to upload course media.');
   }
@@ -183,7 +183,7 @@ export async function uploadFileToDrive(
   }
 
   // Step 2: Upload raw binary via XMLHttpRequest to track upload progress accurately
-  return new Promise<DriveFileItem>((resolve, reject) => {
+  const uploaded = await new Promise<DriveFileItem>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('PUT', uploadUrl, true);
     xhr.setRequestHeader('Content-Type', contentType);
@@ -226,4 +226,186 @@ export async function uploadFileToDrive(
 
     xhr.send(file);
   });
+
+  // Step 3: Keep file Restricted (private) and disable download, print, and copy for viewers
+  let hardened = false;
+  if (cachedDriveToken && uploaded.id) {
+    hardened = await hardenRestrictedDriveFile(uploaded.id);
+  }
+
+  return { ...uploaded, restrictedProtected: hardened };
+}
+
+export async function hardenRestrictedDriveFile(fileId: string): Promise<boolean> {
+  if (!cachedDriveToken || !fileId) return false;
+  try {
+    const res = await fetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?supportsAllDrives=true`,
+      {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${cachedDriveToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          copyRequiresWriterPermission: true,
+          writersCanShare: false,
+        }),
+      }
+    );
+    if (res.status === 401) {
+      cachedDriveToken = null;
+      throw new DriveAuthExpiredError();
+    }
+    return res.ok;
+  } catch (err) {
+    if (err instanceof DriveAuthExpiredError) throw err;
+    return false;
+  }
+}
+
+export interface DriveAclSyncResult {
+  granted: number;
+  revoked: number;
+  skippedExternal: string[];
+  warnings: string[];
+}
+
+export async function grantDriveAccessToUsers(
+  fileIds: string[],
+  emails: string[]
+): Promise<DriveAclSyncResult> {
+  if (!cachedDriveToken) {
+    throw new DriveAuthExpiredError('Connect Google Drive first to share Restricted course files.');
+  }
+
+  const uniqueFiles = Array.from(new Set(fileIds.map((f) => f.trim()).filter(Boolean)));
+  const uniqueEmails = Array.from(
+    new Set(emails.map((e) => e.trim().toLowerCase()).filter((e) => e.includes('@')))
+  );
+
+  const result: DriveAclSyncResult = { granted: 0, revoked: 0, skippedExternal: [], warnings: [] };
+  if (uniqueFiles.length === 0 || uniqueEmails.length === 0) return result;
+
+  for (const fileId of uniqueFiles) {
+    await hardenRestrictedDriveFile(fileId).catch((err) => {
+      if (err instanceof DriveAuthExpiredError) throw err;
+    });
+
+    for (const email of uniqueEmails) {
+      const res = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/permissions?supportsAllDrives=true&sendNotificationEmail=false`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${cachedDriveToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            role: 'reader',
+            type: 'user',
+            emailAddress: email,
+          }),
+        }
+      );
+
+      if (res.status === 401) {
+        cachedDriveToken = null;
+        throw new DriveAuthExpiredError();
+      }
+      if (res.status === 403 || res.status === 404) {
+        if (!result.skippedExternal.includes(fileId)) {
+          result.skippedExternal.push(fileId);
+        }
+        continue;
+      }
+      if (!res.ok) {
+        const msg = await parseGoogleError(res, `Unable to share Drive file ${fileId} with ${email}.`);
+        result.warnings.push(msg);
+        continue;
+      }
+      result.granted += 1;
+    }
+  }
+
+  return result;
+}
+
+export async function revokeDriveAccessFromUsers(
+  fileIds: string[],
+  emails: string[]
+): Promise<DriveAclSyncResult> {
+  if (!cachedDriveToken) {
+    throw new DriveAuthExpiredError('Connect Google Drive first to revoke Drive access.');
+  }
+
+  const uniqueFiles = Array.from(new Set(fileIds.map((f) => f.trim()).filter(Boolean)));
+  const emailSet = new Set(emails.map((e) => e.trim().toLowerCase()).filter((e) => e.includes('@')));
+
+  const result: DriveAclSyncResult = { granted: 0, revoked: 0, skippedExternal: [], warnings: [] };
+  if (uniqueFiles.length === 0 || emailSet.size === 0) return result;
+
+  for (const fileId of uniqueFiles) {
+    const listRes = await fetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/permissions?fields=permissions(id,emailAddress,type,role)&supportsAllDrives=true`,
+      {
+        headers: { Authorization: `Bearer ${cachedDriveToken}` },
+      }
+    );
+
+    if (listRes.status === 401) {
+      cachedDriveToken = null;
+      throw new DriveAuthExpiredError();
+    }
+    if (listRes.status === 403 || listRes.status === 404) {
+      if (!result.skippedExternal.includes(fileId)) {
+        result.skippedExternal.push(fileId);
+      }
+      continue;
+    }
+    if (!listRes.ok) {
+      const msg = await parseGoogleError(listRes, `Unable to inspect Drive permissions for ${fileId}.`);
+      result.warnings.push(msg);
+      continue;
+    }
+
+    const data = (await listRes.json()) as {
+      permissions?: Array<{ id?: string; emailAddress?: string; type?: string; role?: string }>;
+    };
+    const perms = Array.isArray(data.permissions) ? data.permissions : [];
+
+    for (const perm of perms) {
+      if (
+        perm.id &&
+        perm.type === 'user' &&
+        perm.role !== 'owner' &&
+        perm.emailAddress &&
+        emailSet.has(perm.emailAddress.trim().toLowerCase())
+      ) {
+        const delRes = await fetch(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/permissions/${encodeURIComponent(perm.id)}?supportsAllDrives=true`,
+          {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${cachedDriveToken}` },
+          }
+        );
+
+        if (delRes.status === 401) {
+          cachedDriveToken = null;
+          throw new DriveAuthExpiredError();
+        }
+        if (delRes.status === 403) {
+          if (!result.skippedExternal.includes(fileId)) {
+            result.skippedExternal.push(fileId);
+          }
+          continue;
+        }
+        if (delRes.ok) {
+          result.revoked += 1;
+        }
+      }
+    }
+  }
+
+  return result;
 }

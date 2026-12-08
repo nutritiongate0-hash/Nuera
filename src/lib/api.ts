@@ -36,8 +36,15 @@ export async function apiRequest<T = any>(
       msg = String(data.error);
     } else if (res.status === 403) {
       msg = 'Access denied (403). Check that your account is authorized for this portal or refresh the page.';
+    } else if (res.status === 404 && path.startsWith('/api/')) {
+      msg = 'Backend API (/api) was not found on this host. Make sure the Node.js server is running alongside the frontend.';
     }
     throw new Error(msg);
+  }
+  if (path.startsWith('/api/') && !contentType.includes('application/json')) {
+    throw new Error(
+      'Backend API (/api) returned HTML instead of JSON. Static-only hosts (like Cloudflare static Workers) must also run or proxy the Node.js Express server.'
+    );
   }
   return data as T;
 }

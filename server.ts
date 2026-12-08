@@ -25,6 +25,7 @@ import {
   hashPassword,
   hashToken,
   isValidDriveFileId,
+  isValidEmail,
   isValidPhone,
   normalizePhone,
   verifyPassword,
@@ -36,10 +37,7 @@ app.use(express.json({ limit: '2mb' }));
 
 const ACADEMY_OWNER_EMAIL = (process.env.ADMIN_EMAIL?.trim() || 'nutritiongate0@gmail.com').toLowerCase();
 
-// Ephemeral HMAC key for short-lived media tickets (in-memory fallback if env unset)
-const MEDIA_SIGNING_KEY = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
-
-// In-memory Admin Google Drive OAuth token vault (never persisted to disk, never exposed to students)
+// In-memory Admin Google Drive connection status (never persisted to disk, never exposed to students)
 let activeAdminDriveAccessToken: string | null = null;
 let activeAdminDriveConnectedBy: string | null = null;
 let activeAdminDriveUpdatedAt: number = 0;
@@ -717,9 +715,9 @@ app.post(
       return;
     }
 
-    const normalizedEmail = typeof email === 'string' && email.trim() ? email.trim().toLowerCase() : null;
-    if (normalizedEmail && (!normalizedEmail.includes('@') || normalizedEmail.length > 160)) {
-      res.status(400).json({ error: 'Provide a valid Gmail / email address or leave it blank.' });
+    const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    if (!normalizedEmail || !isValidEmail(normalizedEmail)) {
+      res.status(400).json({ error: 'A valid student Gmail address is required.' });
       return;
     }
 
@@ -734,16 +732,14 @@ app.post(
       return;
     }
 
-    if (normalizedEmail) {
-      const existingEmailSnap = await firestore
-        .collection(COLLECTIONS.students)
-        .where('email', '==', normalizedEmail)
-        .limit(1)
-        .get();
-      if (!existingEmailSnap.empty) {
-        res.status(409).json({ error: 'A student account with this Gmail address already exists.' });
-        return;
-      }
+    const existingEmailSnap = await firestore
+      .collection(COLLECTIONS.students)
+      .where('email', '==', normalizedEmail)
+      .limit(1)
+      .get();
+    if (!existingEmailSnap.empty) {
+      res.status(409).json({ error: 'A student account with this Gmail address already exists.' });
+      return;
     }
 
     const tier =
@@ -824,26 +820,22 @@ app.patch(
       return;
     }
 
-    const normalizedEmail = typeof email === 'string' && email.trim() ? email.trim().toLowerCase() : null;
-    if (normalizedEmail && (!normalizedEmail.includes('@') || normalizedEmail.length > 160)) {
-      res.status(400).json({ error: 'Provide a valid Gmail / email address or leave it blank.' });
+    const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    if (!normalizedEmail || !isValidEmail(normalizedEmail)) {
+      res.status(400).json({ error: 'A valid student Gmail address is required.' });
       return;
     }
 
-    if (normalizedEmail) {
-      const existingEmailSnap = await firestore
-        .collection(COLLECTIONS.students)
-        .where('email', '==', normalizedEmail)
-        .limit(1)
-        .get();
-      if (!existingEmailSnap.empty && existingEmailSnap.docs[0].id !== studentId) {
-        res.status(409).json({ error: 'Another student account is already linked to this Gmail address.' });
-        return;
-      }
-      await studentRef.update({ email: normalizedEmail });
-    } else {
-      await studentRef.update({ email: '' });
+    const existingEmailSnap = await firestore
+      .collection(COLLECTIONS.students)
+      .where('email', '==', normalizedEmail)
+      .limit(1)
+      .get();
+    if (!existingEmailSnap.empty && existingEmailSnap.docs[0].id !== studentId) {
+      res.status(409).json({ error: 'Another student account is already linked to this Gmail address.' });
+      return;
     }
+    await studentRef.update({ email: normalizedEmail });
 
     res.json({ ok: true, email: normalizedEmail });
   })
@@ -1757,27 +1749,8 @@ app.get(
 );
 
 // ==========================================
-// GOOGLE DRIVE MEDIA TICKET & STREAM PROXY
+// GOOGLE DRIVE DIRECT EMBED TICKET ($0 SERVER EGRESS)
 // ==========================================
-
-function signMediaTicket(payload: { userId: string; fileId: string; kind: string; exp: number }): string {
-  const data = Buffer.from(JSON.stringify(payload)).toString('base64url');
-  const sig = crypto.createHmac('sha256', MEDIA_SIGNING_KEY).update(data).digest('base64url');
-  return `${data}.${sig}`;
-}
-
-function verifyMediaTicket(ticket: string): { userId: string; fileId: string; kind: string; exp: number } | null {
-  const parts = ticket.split('.');
-  if (parts.length !== 2) return null;
-  const [data, sig] = parts;
-  const expected = crypto.createHmac('sha256', MEDIA_SIGNING_KEY).update(data).digest('base64url');
-  const a = Buffer.from(sig);
-  const b = Buffer.from(expected);
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
-  const parsed = JSON.parse(Buffer.from(data, 'base64url').toString('utf8'));
-  if (!parsed || typeof parsed.exp !== 'number' || parsed.exp < Date.now()) return null;
-  return parsed;
-}
 
 app.get(
   '/api/drive/ticket/:moduleId/:kind',
@@ -1801,114 +1774,88 @@ app.get(
       driveMaterialMime?: string;
     };
 
+    let viewerEmail = '';
     if (ctx.role === 'student') {
-      const unlockSnap = await firestore
-        .collection(COLLECTIONS.studentModuleUnlocks)
-        .doc(`${ctx.userId}_${moduleId}`)
-        .get();
+      const [unlockSnap, studentSnap] = await Promise.all([
+        firestore.collection(COLLECTIONS.studentModuleUnlocks).doc(`${ctx.userId}_${moduleId}`).get(),
+        firestore.collection(COLLECTIONS.students).doc(ctx.userId).get(),
+      ]);
       if (!unlockSnap.exists) {
         res.status(403).json({ error: 'Module is locked for your account.' });
         return;
       }
+      const studentData = studentSnap.exists
+        ? (studentSnap.data() as { email?: string; status?: string })
+        : undefined;
+      if (!studentData || studentData.status !== 'active') {
+        res.status(401).json({ error: 'Student account is unavailable.' });
+        return;
+      }
+      const linkedEmail = typeof studentData.email === 'string' ? studentData.email.trim().toLowerCase() : '';
+      if (!linkedEmail || !isValidEmail(linkedEmail)) {
+        res.status(422).json({
+          error:
+            'Your NuEra student profile does not have a Gmail address linked yet. Ask your Academy Administrator to add your Gmail to watch Restricted Google Drive lessons.',
+        });
+        return;
+      }
+      viewerEmail = linkedEmail;
+    } else {
+      viewerEmail = ctx.username.includes('@') ? ctx.username.trim().toLowerCase() : ACADEMY_OWNER_EMAIL;
     }
 
     const fileId = kind === 'video' ? mod.driveVideoId || '' : mod.driveMaterialId || '';
     if (!fileId || !isValidDriveFileId(fileId)) {
-      res.json({ mode: 'interactive-clinical-stream', fileId: null });
+      res.json({ mode: 'interactive-clinical-stream', fileId: null, authorizedEmail: viewerEmail });
       return;
     }
 
-    const driveTokenAvailable = Boolean(
-      activeAdminDriveAccessToken && Date.now() - activeAdminDriveUpdatedAt < 55 * 60 * 1000
-    );
-
-    const ticket = signMediaTicket({
-      userId: ctx.userId,
-      fileId,
-      kind,
-      exp: Date.now() + 5 * 60 * 1000,
-    });
+    // When the Admin's Drive token is fresh in memory, cross-check that the student's Gmail is on the Drive file's ACL
+    const driveTokenFresh =
+      Boolean(activeAdminDriveAccessToken) && Date.now() - activeAdminDriveUpdatedAt < 55 * 60 * 1000;
+    if (ctx.role === 'student' && driveTokenFresh && activeAdminDriveAccessToken) {
+      try {
+        const permRes = await fetch(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/permissions?fields=permissions(emailAddress,type,role)&supportsAllDrives=true`,
+          {
+            headers: { Authorization: `Bearer ${activeAdminDriveAccessToken}` },
+          }
+        );
+        if (permRes.ok) {
+          const permData = (await permRes.json()) as {
+            permissions?: Array<{ emailAddress?: string; type?: string; role?: string }>;
+          };
+          const perms = Array.isArray(permData.permissions) ? permData.permissions : [];
+          if (perms.length > 0) {
+            const hasAccess = perms.some(
+              (p) =>
+                p.type === 'anyone' ||
+                p.type === 'domain' ||
+                p.type === 'group' ||
+                (p.emailAddress && p.emailAddress.trim().toLowerCase() === viewerEmail)
+            );
+            if (!hasAccess) {
+              res.status(422).json({
+                error: `Your Gmail (${viewerEmail}) is enabled in NuEra, but it is not yet in this Google Drive file's sharing list. Ask your Academy Administrator to click "Sync Drive Sharing" in Students & Unlocks.`,
+              });
+              return;
+            }
+          }
+        }
+      } catch {
+        // Fall through: Google Drive itself natively enforces Restricted ACLs inside the iframe
+      }
+    }
 
     res.json({
-      mode: driveTokenAvailable ? 'drive-api-stream' : 'drive-embed-fallback',
-      streamUrl: `/api/drive/stream/${encodeURIComponent(fileId)}?ticket=${encodeURIComponent(ticket)}`,
-      previewUrl: `https://drive.google.com/file/d/${encodeURIComponent(fileId)}/preview`,
+      mode: 'drive-embed-fallback',
+      previewUrl: `https://drive.google.com/file/d/${encodeURIComponent(fileId)}/preview?authuser=${encodeURIComponent(viewerEmail)}`,
       fileId,
       mimeType: mod.driveMaterialMime || (kind === 'video' ? 'video/mp4' : 'application/pdf'),
+      authorizedEmail: viewerEmail,
     });
   })
 );
-
-app.get('/api/drive/stream/:fileId', async (req: Request, res: Response) => {
-  try {
-    const { fileId } = req.params;
-    const ticket = typeof req.query.ticket === 'string' ? req.query.ticket : '';
-    if (!isValidDriveFileId(fileId) || !ticket) {
-      res.status(401).json({ error: 'Unauthorized media request.' });
-      return;
-    }
-
-    const parsed = verifyMediaTicket(ticket);
-    if (!parsed || parsed.fileId !== fileId) {
-      res.status(403).json({ error: 'Invalid or expired media ticket.' });
-      return;
-    }
-
-    if (!activeAdminDriveAccessToken) {
-      res.status(503).json({ error: 'Admin Google Drive OAuth session is not connected.' });
-      return;
-    }
-
-    const headers: Record<string, string> = {
-      Authorization: `Bearer ${activeAdminDriveAccessToken}`,
-    };
-    if (typeof req.headers.range === 'string') {
-      headers.Range = req.headers.range;
-    }
-
-    // Strict allowlisted Google Drive API endpoint (prevents SSRF)
-    const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
-    const upstream = await fetch(driveUrl, { headers });
-
-    if (!upstream.ok && upstream.status !== 206) {
-      res.status(upstream.status).json({ error: 'Unable to fetch media stream from Google Drive.' });
-      return;
-    }
-
-    res.status(upstream.status);
-    res.setHeader('Content-Disposition', 'inline');
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-
-    const copyHeaders = ['content-type', 'content-length', 'content-range', 'accept-ranges'];
-    for (const h of copyHeaders) {
-      const val = upstream.headers.get(h);
-      if (val) res.setHeader(h, val);
-    }
-
-    if (!upstream.body) {
-      res.end();
-      return;
-    }
-
-    const reader = upstream.body.getReader();
-    req.on('close', () => {
-      reader.cancel().catch(() => {});
-    });
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      res.write(Buffer.from(value));
-    }
-    res.end();
-  } catch (err) {
-    console.error('Drive stream error:', err);
-    if (!res.headersSent) {
-      res.status(500).json({ error: 'Media streaming error.' });
-    }
-  }
-});
 
 // ==========================================
 // COMMUNITY FORUM ROUTES

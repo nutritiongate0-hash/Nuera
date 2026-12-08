@@ -144,7 +144,7 @@ export default function App() {
       {/* Main Content */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-4 sm:py-8 min-w-0">
         {user.role === 'admin' ? (
-          <AdminStudio user={user} activeTab={adminTab} />
+          <AdminStudio user={user} activeTab={adminTab} onNavigateTab={setAdminTab} />
         ) : (
           <StudentDashboard
             user={user}

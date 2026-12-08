@@ -67,6 +67,11 @@ export function isValidPhone(phone: string): boolean {
   return digits.length >= 7 && digits.length <= 15;
 }
 
+export function isValidEmail(email: string): boolean {
+  const trimmed = email.trim();
+  return trimmed.length >= 5 && trimmed.length <= 160 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed);
+}
+
 export function extractDriveFileId(rawInput: string): string {
   const trimmed = rawInput.trim();
   if (!trimmed) return '';

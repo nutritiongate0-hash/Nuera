@@ -98,6 +98,13 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ onAuthenticated }) => {
       if (err?.code === 'auth/popup-closed-by-user' || err?.code === 'auth/cancelled-popup-request') {
         return;
       }
+      if (err?.code === 'auth/unauthorized-domain') {
+        const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+        setError(
+          `Domain "${host}" is not authorized for Google Sign-In yet. Add "${host}" in Firebase Console → Authentication → Settings → Authorized domains.`
+        );
+        return;
+      }
       setError(err?.message || t.authErrGoogle);
     } finally {
       setGoogleLoading(false);

@@ -1,6 +1,10 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { app } from './app.ts';
 
+export const config = {
+  maxDuration: 30,
+};
+
 /**
  * Vercel serverless entry point wrapping the shared Express app.
  * Reconstructs the original /api/* request path when Vercel routes

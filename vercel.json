@@ -3,8 +3,13 @@
   "framework": null,
   "builds": [
     {
-      "src": "api/index.js",
-      "use": "@vercel/node"
+      "src": "server/vercel-entry.ts",
+      "use": "@vercel/node",
+      "config": {
+        "includeFiles": [
+          "firebase-applet-config.json"
+        ]
+      }
     },
     {
       "src": "package.json",
@@ -17,7 +22,7 @@
   "routes": [
     {
       "src": "^/api/(.*)$",
-      "dest": "/api/index.js?__apiPath=$1"
+      "dest": "/server/vercel-entry.ts?__apiPath=$1"
     },
     {
       "handle": "filesystem"

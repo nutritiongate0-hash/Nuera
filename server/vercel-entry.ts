@@ -24,5 +24,14 @@ export default function handler(req: IncomingMessage & { originalUrl?: string; q
     delete req.query;
   }
 
-  return app(req as Parameters<typeof app>[0], res as Parameters<typeof app>[1]);
+  try {
+    return app(req as Parameters<typeof app>[0], res as Parameters<typeof app>[1]);
+  } catch (err) {
+    console.error('Vercel handler error:', err);
+    if (!res.headersSent) {
+      res.statusCode = 500;
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.end(JSON.stringify({ error: 'Server failed to handle API request.' }));
+    }
+  }
 }

@@ -11,9 +11,11 @@ interface FirebaseAppletConfig {
 }
 
 function loadFirebaseConfig(): FirebaseAppletConfig {
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
     path.resolve(process.cwd(), 'firebase-applet-config.json'),
-    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../firebase-applet-config.json'),
+    path.resolve(moduleDir, '../firebase-applet-config.json'),
+    path.resolve(moduleDir, './firebase-applet-config.json'),
   ];
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) {

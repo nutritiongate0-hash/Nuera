@@ -6,9 +6,7 @@
       "src": "server/vercel-entry.ts",
       "use": "@vercel/node",
       "config": {
-        "includeFiles": [
-          "firebase-applet-config.json"
-        ]
+        "includeFiles": "firebase-applet-config.json"
       }
     },
     {

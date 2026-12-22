@@ -8,7 +8,7 @@ export const config = {
 /**
  * Vercel serverless entry point wrapping the shared Express app.
  * Reconstructs the original /api/* request path when Vercel routes
- * through `/api/index.js?__apiPath=...`, preserving any query parameters.
+ * through `/server/vercel-entry.ts?__apiPath=...`, preserving query parameters.
  */
 export default function handler(req: IncomingMessage & { originalUrl?: string; query?: unknown }, res: ServerResponse) {
   const rawUrl = req.url || '/';

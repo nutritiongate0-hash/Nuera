@@ -1,14 +1,29 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { cert, getApp, getApps, initializeApp, type AppOptions } from 'firebase-admin/app';
 import { getFirestore } from 'firebase-admin/firestore';
-import rawFirebaseConfig from '../firebase-applet-config.json' with { type: 'json' };
 
 interface FirebaseAppletConfig {
   projectId: string;
   firestoreDatabaseId?: string;
 }
 
-const firebaseConfig = rawFirebaseConfig as FirebaseAppletConfig;
+function loadFirebaseConfig(): FirebaseAppletConfig {
+  const candidates = [
+    path.resolve(process.cwd(), 'firebase-applet-config.json'),
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../firebase-applet-config.json'),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return JSON.parse(fs.readFileSync(candidate, 'utf8')) as FirebaseAppletConfig;
+    }
+  }
+  throw new Error('Could not locate firebase-applet-config.json');
+}
+
+const firebaseConfig = loadFirebaseConfig();
 
 function buildAdminOptions(): AppOptions {
   const options: AppOptions = {

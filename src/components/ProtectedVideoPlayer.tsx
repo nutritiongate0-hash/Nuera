@@ -11,6 +11,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { useLanguage } from '../lib/i18n';
+import { ResponsiveDriveFrame } from './ResponsiveDriveFrame';
 
 interface ProtectedVideoPlayerProps {
   moduleId: string;
@@ -59,14 +60,14 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
 
   const watermarkText = `${studentFullName} · ${studentUsername}`;
 
-  // Move watermark position unpredictably every 3.5 seconds to defeat static cropping
+  // Move watermark position unpredictably every 10 seconds to defeat static cropping without distracting
   useEffect(() => {
     const move = () => {
       const nextX = 8 + Math.floor(Math.random() * 54);
       const nextY = 12 + Math.floor(Math.random() * 68);
       setWatermarkPos({ x: nextX, y: nextY });
     };
-    const timer = window.setInterval(move, 3500);
+    const timer = window.setInterval(move, 10000);
     return () => window.clearInterval(timer);
   }, []);
 
@@ -116,17 +117,17 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
         }
         .wm-badge {
           position: absolute;
-          padding: 5px 10px;
-          border-radius: 6px;
-          background: rgba(8, 28, 84, 0.56);
-          border: 1px solid rgba(255, 255, 255, 0.25);
-          color: rgba(255, 255, 255, 0.88);
+          padding: 3px 8px;
+          border-radius: 5px;
+          background: rgba(15, 23, 42, 0.16);
+          border: 1px solid rgba(255, 255, 255, 0.08);
+          color: rgba(255, 255, 255, 0.32);
           font-family: ui-monospace, SFMono-Regular, monospace;
           font-size: 11px;
-          font-weight: 700;
+          font-weight: 600;
           letter-spacing: 0.03em;
-          text-shadow: 0 1px 3px rgba(0, 0, 0, 0.75);
-          transition: top 0.8s cubic-bezier(0.16, 1, 0.3, 1), left 0.8s cubic-bezier(0.16, 1, 0.3, 1);
+          text-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+          transition: top 1.4s ease-in-out, left 1.4s ease-in-out;
           white-space: nowrap;
         }
         .wm-diag {
@@ -138,7 +139,7 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
           align-items: center;
           justify-content: center;
           transform: rotate(-22deg);
-          opacity: 0.14;
+          opacity: 0.08;
           color: #ffffff;
           font-family: ui-monospace, SFMono-Regular, monospace;
           font-size: 12px;
@@ -348,8 +349,8 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
       const px = (watermarkPos.x / 100) * (w - 260) + 18;
       const py = (watermarkPos.y / 100) * (h - 70) + 28;
       ctx.save();
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.24)';
-      ctx.font = '700 14px monospace';
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
+      ctx.font = '600 13px monospace';
       ctx.textAlign = 'left';
       ctx.fillText(watermarkText, px, py);
       ctx.restore();
@@ -481,10 +482,17 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
 
   const frameAspectClass =
     frameAspect === 'portrait'
-      ? 'aspect-[3/4] sm:aspect-video max-h-[72dvh] sm:max-h-none mx-auto'
+      ? 'w-full max-w-[380px] mx-auto aspect-[3/4] max-h-[70dvh] rounded-xl border'
       : frameAspect === 'classic'
-        ? 'aspect-[4/3] min-h-[250px] sm:min-h-0 sm:aspect-[4/3]'
-        : 'aspect-[16/10] min-h-[235px] sm:min-h-0 sm:aspect-video';
+        ? '-mx-4 sm:mx-0 w-[calc(100%+2rem)] sm:w-full aspect-[4/3] rounded-none sm:rounded-xl border-y sm:border'
+        : '-mx-4 sm:mx-0 w-[calc(100%+2rem)] sm:w-full aspect-video rounded-none sm:rounded-xl border-y sm:border';
+
+  const virtualDimensions =
+    frameAspect === 'portrait'
+      ? { width: 540, height: 720 }
+      : frameAspect === 'classic'
+        ? { width: 640, height: 480 }
+        : { width: 640, height: 360 };
 
   return (
     <div className="space-y-2.5">
@@ -495,70 +503,74 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
         onDragStart={(e) => e.preventDefault()}
         className={
           isPseudoFullscreen
-            ? 'fixed inset-0 z-[9999] w-full h-[100dvh] overflow-hidden bg-slate-950 select-none'
+            ? 'fixed inset-0 z-[9999] w-full h-[100dvh] overflow-hidden bg-slate-950 select-none flex flex-col'
             : isFullscreen
               ? 'relative w-full h-full overflow-hidden bg-slate-950 select-none'
-              : `relative -mx-4 sm:mx-0 w-[calc(100%+2rem)] sm:w-full ${frameAspectClass} rounded-none sm:rounded-xl overflow-hidden bg-slate-950 border-y sm:border border-slate-800 select-none`
+              : `relative ${frameAspectClass} overflow-hidden bg-slate-950 border-slate-800 select-none`
         }
       >
-        {/* Mode 1: Direct Drive API Stream via offscreen video -> pixel-composited canvas */}
-        {mode === 'drive-api-stream' && streamUrl && (
-          <video
-            ref={videoRef}
-            src={streamUrl}
-            playsInline
-            muted={isMuted}
-            controlsList="nodownload noplaybackrate"
-            disablePictureInPicture
-            disableRemotePlayback
-            onLoadedMetadata={(e) => {
-              const d = e.currentTarget.duration;
-              if (Number.isFinite(d) && d > 0) setDuration(Math.floor(d));
-            }}
-            onTimeUpdate={(e) => setCurrentTime(Math.floor(e.currentTarget.currentTime))}
-            onEnded={() => setIsPlaying(false)}
-            onError={() => setStreamError(t.streamErrorUnavail)}
-            className="hidden"
-          />
-        )}
-
-        {/* Mode 2: Drive Embed Fallback (constrained to container bounds so mobile Safari/Chrome never crop) */}
-        {mode === 'drive-embed-fallback' && previewUrl ? (
-          <div className="absolute inset-0 w-full h-full overflow-hidden bg-slate-950">
-            <iframe
-              src={previewUrl}
-              title={moduleTitle}
-              style={{ width: '100%', height: '100%', maxWidth: '100%', minWidth: 0 }}
-              className="absolute inset-0 w-full h-full border-0 block"
-              allow="autoplay; encrypted-media"
-              sandbox="allow-scripts allow-same-origin"
-            />
-            {/* Block the Google Drive top-right pop-out / open-in-new-tab button */}
-            <div
-              className="absolute top-0 right-0 w-14 h-14 z-20 cursor-not-allowed"
-              title={t.popoutDisabledTitle}
-              onClick={(e) => e.stopPropagation()}
-            />
-            {/* Shield over Drive's inner bottom-right fullscreen icon and route clicks to NuEra's watermarked container fullscreen */}
+        {isPseudoFullscreen && (
+          <div className="relative z-40 flex items-center justify-between gap-3 px-3 py-2 bg-slate-950/95 border-b border-white/10 shrink-0">
+            <span className="text-xs font-semibold text-white truncate">{moduleTitle}</span>
             <button
               type="button"
               onClick={toggleFullscreen}
-              className="absolute bottom-1.5 right-1.5 z-40 flex items-center justify-center w-10 h-9 rounded-lg bg-slate-900/90 hover:bg-slate-800 text-white border border-white/25 shadow-lg transition cursor-pointer"
-              aria-label={activeFullscreen ? t.exitFullscreenAria : t.enterFullscreenAria}
-              title={activeFullscreen ? t.exitFullscreenAria : t.enterFullscreenAria}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 px-3 py-1.5 min-h-[36px] text-xs font-semibold text-white border border-white/20 shrink-0 cursor-pointer"
             >
-              {activeFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+              <Minimize2 className="w-3.5 h-3.5" />
+              <span>{t.exitFullscreenAria}</span>
             </button>
           </div>
-        ) : (
-          <canvas
-            ref={canvasRef}
-            width={960}
-            height={540}
-            onClick={togglePlay}
-            className="absolute inset-0 w-full h-full object-contain cursor-pointer block"
-          />
         )}
+
+        <div className={isPseudoFullscreen ? 'relative flex-1 w-full overflow-hidden' : 'absolute inset-0 w-full h-full overflow-hidden'}>
+          {/* Mode 1: Direct Drive API Stream via offscreen video -> pixel-composited canvas */}
+          {mode === 'drive-api-stream' && streamUrl && (
+            <video
+              ref={videoRef}
+              src={streamUrl}
+              playsInline
+              muted={isMuted}
+              controlsList="nodownload noplaybackrate"
+              disablePictureInPicture
+              disableRemotePlayback
+              onLoadedMetadata={(e) => {
+                const d = e.currentTarget.duration;
+                if (Number.isFinite(d) && d > 0) setDuration(Math.floor(d));
+              }}
+              onTimeUpdate={(e) => setCurrentTime(Math.floor(e.currentTarget.currentTime))}
+              onEnded={() => setIsPlaying(false)}
+              onError={() => setStreamError(t.streamErrorUnavail)}
+              className="hidden"
+            />
+          )}
+
+          {/* Mode 2: Drive Embed Fallback (virtually scaled on mobile so Drive never expands or crops controls) */}
+          {mode === 'drive-embed-fallback' && previewUrl ? (
+            <div className="absolute inset-0 w-full h-full overflow-hidden bg-slate-950">
+              <ResponsiveDriveFrame
+                src={previewUrl}
+                title={moduleTitle}
+                virtualWidth={virtualDimensions.width}
+                virtualHeight={virtualDimensions.height}
+                sandbox="allow-scripts allow-same-origin"
+                blockPopout
+                popoutTitle={t.popoutDisabledTitle}
+                onToggleFullscreen={toggleFullscreen}
+                isFullscreenActive={activeFullscreen}
+                fullscreenAriaLabel={activeFullscreen ? t.exitFullscreenAria : t.enterFullscreenAria}
+              />
+            </div>
+          ) : (
+            <canvas
+              ref={canvasRef}
+              width={960}
+              height={540}
+              onClick={togglePlay}
+              className="absolute inset-0 w-full h-full object-contain cursor-pointer block"
+            />
+          )}
+        </div>
 
         {/* Closed Shadow DOM Forensic Watermark Overlay */}
         <div ref={shieldHostRef} aria-hidden="true" className="absolute inset-0 z-30 pointer-events-none" />

@@ -40,6 +40,7 @@ import type { AuthUser, CertificateConfig, Course, CourseModule, DriveFileItem, 
 import { CertificateRenderer } from './CertificateRenderer';
 import { CommunityForum } from './CommunityForum';
 import { DriveBrowserModal } from './DriveBrowserModal';
+import { ResponsiveDriveFrame } from './ResponsiveDriveFrame';
 
 interface AdminStudioProps {
   user: AuthUser;
@@ -86,12 +87,9 @@ const AdminVideoPreview: React.FC<{
           className="absolute inset-0 w-full h-full object-contain bg-slate-950"
         />
       ) : (
-        <iframe
+        <ResponsiveDriveFrame
           src={`https://drive.google.com/file/d/${encodeURIComponent(cleanId)}/preview`}
           title={title}
-          style={{ width: '100%', height: '100%', maxWidth: '100%', minWidth: 0 }}
-          className="absolute inset-0 w-full h-full border-0 block"
-          allow="autoplay; encrypted-media"
         />
       )}
     </div>

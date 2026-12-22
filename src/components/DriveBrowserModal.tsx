@@ -12,6 +12,7 @@ import {
 } from '../lib/driveAuth';
 import { useLanguage } from '../lib/i18n';
 import type { DriveFileItem } from '../types';
+import { ResponsiveDriveFrame } from './ResponsiveDriveFrame';
 
 interface DriveBrowserModalProps {
   isOpen: boolean;
@@ -271,12 +272,9 @@ export const DriveBrowserModal: React.FC<DriveBrowserModalProps> = ({
                     </div>
                   </div>
                   <div className="relative w-full aspect-video bg-slate-950 overflow-hidden">
-                    <iframe
+                    <ResponsiveDriveFrame
                       src={`https://drive.google.com/file/d/${encodeURIComponent(previewFile.id)}/preview`}
                       title={previewFile.name}
-                      style={{ width: '100%', height: '100%', maxWidth: '100%', minWidth: 0 }}
-                      className="absolute inset-0 w-full h-full border-0 block"
-                      allow="autoplay; encrypted-media"
                     />
                   </div>
                 </div>

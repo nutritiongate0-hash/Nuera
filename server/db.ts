@@ -1,22 +1,44 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
-import { getApp, getApps, initializeApp } from 'firebase-admin/app';
+import { cert, getApp, getApps, initializeApp, type AppOptions } from 'firebase-admin/app';
 import { getFirestore } from 'firebase-admin/firestore';
+import rawFirebaseConfig from '../firebase-applet-config.json' with { type: 'json' };
 
 interface FirebaseAppletConfig {
   projectId: string;
   firestoreDatabaseId?: string;
 }
 
-const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-const firebaseConfig = JSON.parse(fs.readFileSync(configPath, 'utf8')) as FirebaseAppletConfig;
+const firebaseConfig = rawFirebaseConfig as FirebaseAppletConfig;
 
-export const adminApp = getApps().length
-  ? getApp()
-  : initializeApp({
-      projectId: firebaseConfig.projectId,
-    });
+function buildAdminOptions(): AppOptions {
+  const options: AppOptions = {
+    projectId: firebaseConfig.projectId,
+  };
+
+  const rawServiceAccount = process.env.FIREBASE_SERVICE_ACCOUNT_KEY?.trim();
+  if (rawServiceAccount) {
+    try {
+      const parsed = JSON.parse(rawServiceAccount) as {
+        project_id?: string;
+        client_email?: string;
+        private_key?: string;
+      };
+      if (parsed.client_email && parsed.private_key) {
+        options.credential = cert({
+          projectId: parsed.project_id || firebaseConfig.projectId,
+          clientEmail: parsed.client_email,
+          privateKey: parsed.private_key.replace(/\\n/g, '\n'),
+        });
+      }
+    } catch {
+      console.warn('Invalid FIREBASE_SERVICE_ACCOUNT_KEY JSON; falling back to default credentials.');
+    }
+  }
+
+  return options;
+}
+
+export const adminApp = getApps().length ? getApp() : initializeApp(buildAdminOptions());
 
 export const firestore =
   firebaseConfig.firestoreDatabaseId && firebaseConfig.firestoreDatabaseId !== '(default)'
@@ -80,4 +102,14 @@ export function isFirestorePermissionError(err: unknown): boolean {
   const code = (err as { code?: unknown }).code;
   const msg = String((err as { message?: unknown }).message || '');
   return code === 7 || msg.includes('PERMISSION_DENIED') || msg.includes('Missing or insufficient permissions');
+}
+
+export function isMissingCredentialsError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const msg = String((err as { message?: unknown }).message || '');
+  return (
+    msg.includes('Could not load the default credentials') ||
+    msg.includes('Unable to detect a Project Id') ||
+    msg.includes('UNAUTHENTICATED')
+  );
 }

@@ -22,7 +22,11 @@ function loadFirebaseConfig(): FirebaseAppletConfig {
       return JSON.parse(fs.readFileSync(candidate, 'utf8')) as FirebaseAppletConfig;
     }
   }
-  throw new Error('Could not locate firebase-applet-config.json');
+  return {
+    projectId: process.env.FIREBASE_PROJECT_ID?.trim() || 'gen-lang-client-0581803929',
+    firestoreDatabaseId:
+      process.env.FIRESTORE_DATABASE_ID?.trim() || 'ai-studio-nuera-60cb236b-9755-40cf-9a72-8648408962a6',
+  };
 }
 
 const firebaseConfig = loadFirebaseConfig();

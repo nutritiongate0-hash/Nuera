@@ -18,6 +18,9 @@ function stripOuterQuotes(value) {
   }
   return trimmed;
 }
+function normalizePrivateKey(raw) {
+  return stripOuterQuotes(raw).replace(/\\n/g, "\n").replace(/\r\n/g, "\n").trim();
+}
 function loadFileFirebaseConfig() {
   const candidates = [path.resolve(process.cwd(), "firebase-applet-config.json")];
   try {
@@ -26,74 +29,100 @@ function loadFileFirebaseConfig() {
   } catch {
   }
   for (const configPath of candidates) {
-    if (fs.existsSync(configPath)) {
-      return JSON.parse(fs.readFileSync(configPath, "utf8"));
+    try {
+      if (fs.existsSync(configPath)) {
+        return JSON.parse(fs.readFileSync(configPath, "utf8"));
+      }
+    } catch {
     }
   }
   return {};
 }
-function loadServiceAccountFromEnv() {
-  const rawJsonEnv = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
-  if (rawJsonEnv) {
-    const unwrapped = stripOuterQuotes(rawJsonEnv);
-    let parsed;
+function parseServiceAccountJson(rawJsonEnv) {
+  const unwrapped = stripOuterQuotes(rawJsonEnv);
+  let candidate = unwrapped.startsWith("{") ? unwrapped : Buffer.from(unwrapped, "base64").toString("utf8").trim();
+  let parsed;
+  try {
+    parsed = JSON.parse(candidate);
+  } catch {
+    const repaired = candidate.replace(/\r?\n/g, "\\n");
     try {
-      const candidate = unwrapped.startsWith("{") ? unwrapped : Buffer.from(unwrapped, "base64").toString("utf8");
-      parsed = JSON.parse(candidate);
+      parsed = JSON.parse(repaired);
     } catch {
       throw new Error(
-        "FIREBASE_SERVICE_ACCOUNT_JSON is not valid JSON or base64-encoded JSON. Paste the exact contents of your Firebase service account JSON file."
+        "FIREBASE_SERVICE_ACCOUNT_JSON is not valid JSON or base64-encoded JSON. Copy the entire downloaded Firebase service account JSON file (from { to }) without extra quotes."
       );
     }
-    const projectId = typeof parsed.project_id === "string" ? parsed.project_id : typeof parsed.projectId === "string" ? parsed.projectId : "";
-    const clientEmail2 = typeof parsed.client_email === "string" ? parsed.client_email : typeof parsed.clientEmail === "string" ? parsed.clientEmail : "";
-    const rawPrivateKey2 = typeof parsed.private_key === "string" ? parsed.private_key : typeof parsed.privateKey === "string" ? parsed.privateKey : "";
-    if (!projectId || !clientEmail2 || !rawPrivateKey2) {
-      throw new Error(
-        "FIREBASE_SERVICE_ACCOUNT_JSON is missing required fields (project_id, client_email, or private_key)."
-      );
-    }
-    return {
-      projectId,
-      clientEmail: clientEmail2,
-      privateKey: rawPrivateKey2.replace(/\\n/g, "\n")
-    };
   }
-  const clientEmail = process.env.FIREBASE_CLIENT_EMAIL?.trim();
-  const rawPrivateKey = process.env.FIREBASE_PRIVATE_KEY?.trim();
-  if (clientEmail && rawPrivateKey) {
-    const projectId = process.env.FIREBASE_PROJECT_ID?.trim() || loadFileFirebaseConfig().projectId || "";
-    if (!projectId) {
-      throw new Error(
-        "FIREBASE_PROJECT_ID is required when using FIREBASE_CLIENT_EMAIL and FIREBASE_PRIVATE_KEY."
-      );
-    }
-    return {
-      projectId: stripOuterQuotes(projectId),
-      clientEmail: stripOuterQuotes(clientEmail),
-      privateKey: stripOuterQuotes(rawPrivateKey).replace(/\\n/g, "\n")
-    };
+  const projectId = typeof parsed.project_id === "string" ? parsed.project_id : typeof parsed.projectId === "string" ? parsed.projectId : "";
+  const clientEmail = typeof parsed.client_email === "string" ? parsed.client_email : typeof parsed.clientEmail === "string" ? parsed.clientEmail : "";
+  const rawPrivateKey = typeof parsed.private_key === "string" ? parsed.private_key : typeof parsed.privateKey === "string" ? parsed.privateKey : "";
+  if (!projectId || !clientEmail || !rawPrivateKey) {
+    throw new Error(
+      "FIREBASE_SERVICE_ACCOUNT_JSON is missing required fields (project_id, client_email, or private_key)."
+    );
   }
-  return null;
+  return {
+    projectId: projectId.trim(),
+    clientEmail: clientEmail.trim(),
+    privateKey: normalizePrivateKey(rawPrivateKey)
+  };
 }
-var fileConfig = loadFileFirebaseConfig();
-var serviceAccount = loadServiceAccountFromEnv();
-var resolvedProjectId = process.env.FIREBASE_PROJECT_ID?.trim() || serviceAccount?.projectId || fileConfig.projectId || "";
-var resolvedDatabaseId = process.env.FIRESTORE_DATABASE_ID?.trim() || fileConfig.firestoreDatabaseId || "(default)";
-if (!resolvedProjectId) {
-  throw new Error(
-    "Missing Firebase project ID. Include firebase-applet-config.json or set FIREBASE_PROJECT_ID."
-  );
-}
-var adminApp = getApps().length ? getApp() : initializeApp(
-  serviceAccount ? {
-    credential: cert(serviceAccount),
-    projectId: resolvedProjectId
-  } : {
-    projectId: resolvedProjectId
+function initializeFirebaseAdmin() {
+  try {
+    const fileConfig = loadFileFirebaseConfig();
+    let serviceAccount = null;
+    let mode = "adc-fallback";
+    const rawJsonEnv = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
+    const clientEmail = process.env.FIREBASE_CLIENT_EMAIL?.trim();
+    const rawPrivateKey = process.env.FIREBASE_PRIVATE_KEY?.trim();
+    if (rawJsonEnv) {
+      serviceAccount = parseServiceAccountJson(rawJsonEnv);
+      mode = "service-account-json";
+    } else if (clientEmail && rawPrivateKey) {
+      const projectId = process.env.FIREBASE_PROJECT_ID?.trim() || fileConfig.projectId || "";
+      if (!projectId) {
+        throw new Error(
+          "FIREBASE_PROJECT_ID is required when using FIREBASE_CLIENT_EMAIL and FIREBASE_PRIVATE_KEY."
+        );
+      }
+      serviceAccount = {
+        projectId: stripOuterQuotes(projectId),
+        clientEmail: stripOuterQuotes(clientEmail),
+        privateKey: normalizePrivateKey(rawPrivateKey)
+      };
+      mode = "env-fields";
+    }
+    const resolvedProjectId = process.env.FIREBASE_PROJECT_ID?.trim() || serviceAccount?.projectId || fileConfig.projectId || "";
+    const resolvedDatabaseId = process.env.FIRESTORE_DATABASE_ID?.trim() || fileConfig.firestoreDatabaseId || "(default)";
+    if (!resolvedProjectId) {
+      throw new Error(
+        "Missing Firebase project ID. Include firebase-applet-config.json or set FIREBASE_PROJECT_ID."
+      );
+    }
+    const app2 = getApps().length ? getApp() : initializeApp(
+      serviceAccount ? {
+        credential: cert(serviceAccount),
+        projectId: resolvedProjectId
+      } : {
+        projectId: resolvedProjectId
+      }
+    );
+    const db = resolvedDatabaseId && resolvedDatabaseId !== "(default)" ? getFirestore(app2, resolvedDatabaseId) : getFirestore(app2);
+    return { app: app2, db, mode, error: null };
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const safeMsg = rawMsg.includes("FIREBASE_") || rawMsg.includes("Missing Firebase") ? rawMsg : `Firebase Admin initialization failed: ${rawMsg}`;
+    console.error("[firebase-admin init error]", safeMsg);
+    return { app: null, db: null, mode: "error", error: safeMsg };
   }
-);
-var firestore = resolvedDatabaseId && resolvedDatabaseId !== "(default)" ? getFirestore(adminApp, resolvedDatabaseId) : getFirestore(adminApp);
+}
+var initResult = initializeFirebaseAdmin();
+var firebaseCredentialMode = initResult.mode;
+var firebaseInitError = initResult.error;
+var firebaseReady = Boolean(initResult.app && initResult.db && !initResult.error);
+var adminApp = initResult.app;
+var firestore = initResult.db;
 var COLLECTIONS = {
   adminAuth: "admin_auth",
   serverConfig: "server_config",
@@ -139,7 +168,7 @@ function isFirestorePermissionError(err) {
 function isFirestoreCredentialError(err) {
   if (!err || typeof err !== "object") return false;
   const msg = String(err.message || "");
-  return msg.includes("Could not load the default credentials") || msg.includes("Unable to detect a Project Id") || msg.includes("DECODER routines") || msg.includes("PEM routines") || msg.includes("invalid_grant") || msg.includes("FIREBASE_SERVICE_ACCOUNT_JSON") || msg.includes("FIREBASE_PROJECT_ID");
+  return msg.includes("Could not load the default credentials") || msg.includes("Unable to detect a Project Id") || msg.includes("DECODER routines") || msg.includes("PEM routines") || msg.includes("invalid_grant") || msg.includes("Failed to parse private key") || msg.includes("FIREBASE_SERVICE_ACCOUNT_JSON") || msg.includes("FIREBASE_PROJECT_ID");
 }
 
 // server/seed.ts
@@ -650,7 +679,25 @@ async function deleteCollectionMatches(collectionName, field, value) {
   await batch.commit();
 }
 app.get("/api/health", (_req, res) => {
-  res.json({ ok: true });
+  res.json({
+    ok: true,
+    firebaseReady,
+    credentialMode: firebaseCredentialMode,
+    ...firebaseInitError ? { error: firebaseInitError } : {}
+  });
+});
+app.use("/api", (req, res, next) => {
+  if (req.path === "/health") {
+    next();
+    return;
+  }
+  if (!firebaseReady || firebaseInitError) {
+    res.status(503).json({
+      error: firebaseInitError || "Firebase Admin is not configured on this server. Set FIREBASE_SERVICE_ACCOUNT_JSON in Vercel Environment Variables and redeploy."
+    });
+    return;
+  }
+  next();
 });
 function getConfiguredAdminPasscode() {
   const val = process.env.ADMIN_PASSCODE?.trim();

@@ -6,6 +6,9 @@ import { getAuth as getFirebaseAdminAuth } from 'firebase-admin/auth';
 import {
   adminApp,
   COLLECTIONS,
+  firebaseCredentialMode,
+  firebaseInitError,
+  firebaseReady,
   firestore,
   getCredentialVaultKey,
   isFirestoreCredentialError,
@@ -186,7 +189,29 @@ async function deleteCollectionMatches(collectionName: string, field: string, va
 
 // Health check endpoint for deployment verification
 app.get('/api/health', (_req: Request, res: Response) => {
-  res.json({ ok: true });
+  res.json({
+    ok: true,
+    firebaseReady,
+    credentialMode: firebaseCredentialMode,
+    ...(firebaseInitError ? { error: firebaseInitError } : {}),
+  });
+});
+
+// Return a clear JSON error instead of a generic 500 crash if Firebase Admin failed to initialize
+app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+  if (req.path === '/health') {
+    next();
+    return;
+  }
+  if (!firebaseReady || firebaseInitError) {
+    res.status(503).json({
+      error:
+        firebaseInitError ||
+        'Firebase Admin is not configured on this server. Set FIREBASE_SERVICE_ACCOUNT_JSON in Vercel Environment Variables and redeploy.',
+    });
+    return;
+  }
+  next();
 });
 
 function getConfiguredAdminPasscode(): string | null {

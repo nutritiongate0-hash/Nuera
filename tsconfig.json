@@ -4,6 +4,7 @@
     "experimentalDecorators": true,
     "useDefineForClassFields": false,
     "module": "ESNext",
+    "types": ["vite/client", "vite-plugin-pwa/client"],
     "lib": [
       "ES2022",
       "DOM",
@@ -20,7 +21,7 @@
         "./*"
       ]
     },
-    "rewriteRelativeImportExtensions": true,
+    "allowImportingTsExtensions": true,
     "noEmit": true
   },
   "exclude": ["dist"]

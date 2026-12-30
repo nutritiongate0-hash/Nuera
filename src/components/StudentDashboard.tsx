@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -16,7 +16,7 @@ import {
   Unlock,
   X,
 } from 'lucide-react';
-import { apiRequest } from '../lib/api';
+import { ApiError, apiRequest } from '../lib/api';
 import { useLanguage } from '../lib/i18n';
 import type { AuthUser, CertificateRecord, Course, CourseModule, CourseQuiz } from '../types';
 import { CertificateRenderer } from './CertificateRenderer';
@@ -28,6 +28,7 @@ interface StudentDashboardProps {
   user: AuthUser;
   activeTab: 'courses' | 'certifications' | 'forum';
   onOpenCertifications?: () => void;
+  onSessionExpired?: () => void;
 }
 
 type ClassroomStage =
@@ -42,6 +43,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   user,
   activeTab,
   onOpenCertifications,
+  onSessionExpired,
 }) => {
   const { t, translateTrack, translateTier } = useLanguage();
   const [courses, setCourses] = useState<Course[]>([]);
@@ -71,19 +73,195 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   const [loadingMedia, setLoadingMedia] = useState(false);
   const [mediaError, setMediaError] = useState<string | null>(null);
 
-  const loadDashboard = async () => {
-    try {
-      const res = await apiRequest<{ courses: Course[]; certificates: CertificateRecord[] }>('/api/student/dashboard');
-      setCourses(res.courses);
-      setCertificates(res.certificates);
-    } finally {
-      setLoading(false);
-    }
-  };
+  const [unlockNotice, setUnlockNotice] = useState<string | null>(null);
+  const syncVersionsRef = useRef<{ unlockVersion: number; curriculumVersion: number } | null>(null);
+  const prevUnlockStateRef = useRef<{ modules: Map<string, { locked: boolean; title: string }>; quizzes: Map<string, { locked: boolean; title: string }> } | null>(null);
+  const stageRef = useRef<ClassroomStage | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
+  const refreshingRef = useRef(false);
+  const onSessionExpiredRef = useRef(onSessionExpired);
+  const tRef = useRef(t);
 
   useEffect(() => {
-    loadDashboard();
+    stageRef.current = stage;
+  }, [stage]);
+
+  useEffect(() => {
+    onSessionExpiredRef.current = onSessionExpired;
+  }, [onSessionExpired]);
+
+  useEffect(() => {
+    tRef.current = t;
+  }, [t]);
+
+  const showUnlockNotice = useCallback((message: string) => {
+    setUnlockNotice(message);
+    if (noticeTimerRef.current) {
+      window.clearTimeout(noticeTimerRef.current);
+    }
+    noticeTimerRef.current = window.setTimeout(() => {
+      setUnlockNotice(null);
+      noticeTimerRef.current = null;
+    }, 6000);
   }, []);
+
+  const fetchMediaForModule = useCallback(async (mod: CourseModule) => {
+    setMediaTicket(null);
+    setMaterialTicket(null);
+    setMediaError(null);
+    if (mod.locked) return;
+
+    setLoadingMedia(true);
+    try {
+      const ticket = await apiRequest(`/api/drive/ticket/${mod.id}/video`);
+      setMediaTicket(ticket);
+
+      if (mod.hasMaterial) {
+        const mTicket = await apiRequest(`/api/drive/ticket/${mod.id}/material`);
+        setMaterialTicket(mTicket);
+      }
+    } catch (err: any) {
+      setMediaError(err?.message || 'Unable to authorize Restricted lesson stream.');
+    } finally {
+      setLoadingMedia(false);
+    }
+  }, []);
+
+  const loadDashboard = useCallback(
+    async (options: { silent?: boolean } = {}) => {
+      if (refreshingRef.current) return;
+      refreshingRef.current = true;
+      try {
+        const res = await apiRequest<{
+          courses: Course[];
+          certificates: CertificateRecord[];
+          syncVersions?: { unlockVersion: number; curriculumVersion: number };
+        }>('/api/student/dashboard');
+
+        if (res.syncVersions) {
+          syncVersionsRef.current = res.syncVersions;
+        }
+
+        const nextModules = new Map<string, { locked: boolean; title: string }>();
+        const nextQuizzes = new Map<string, { locked: boolean; title: string }>();
+        const newlyUnlockedModules: CourseModule[] = [];
+        const newlyUnlockedQuizzes: CourseQuiz[] = [];
+        const prev = prevUnlockStateRef.current;
+
+        for (const course of res.courses) {
+          for (const mod of course.modules) {
+            nextModules.set(mod.id, { locked: Boolean(mod.locked), title: mod.title });
+            if (prev && !mod.locked) {
+              const prevMod = prev.modules.get(mod.id);
+              if (!prevMod || prevMod.locked) {
+                newlyUnlockedModules.push(mod);
+              }
+            }
+          }
+          for (const q of course.quizzes) {
+            nextQuizzes.set(q.id, { locked: Boolean(q.locked), title: q.title });
+            if (prev && !q.locked) {
+              const prevQuiz = prev.quizzes.get(q.id);
+              if (prevQuiz && prevQuiz.locked) {
+                newlyUnlockedQuizzes.push(q);
+              }
+            }
+          }
+        }
+
+        prevUnlockStateRef.current = { modules: nextModules, quizzes: nextQuizzes };
+        setCourses(res.courses);
+        setCertificates(res.certificates);
+
+        if (options.silent && prev) {
+          const dict = tRef.current;
+          if (newlyUnlockedModules.length === 1) {
+            showUnlockNotice(dict.unlockToastSingle(newlyUnlockedModules[0].title));
+          } else if (newlyUnlockedModules.length > 1) {
+            showUnlockNotice(dict.unlockToastMultiple(newlyUnlockedModules.length));
+          } else if (newlyUnlockedQuizzes.length > 0) {
+            showUnlockNotice(dict.unlockToastQuizReady(newlyUnlockedQuizzes[0].title));
+          }
+
+          // If the student is currently looking at a locked module that just got unlocked, stream it immediately
+          const currentStage = stageRef.current;
+          if (currentStage?.kind === 'lesson') {
+            const justUnlocked = newlyUnlockedModules.find((m) => m.id === currentStage.moduleId);
+            if (justUnlocked) {
+              void fetchMediaForModule(justUnlocked);
+            }
+          }
+        }
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401 && options.silent) {
+          onSessionExpiredRef.current?.();
+        }
+      } finally {
+        refreshingRef.current = false;
+        if (!options.silent) setLoading(false);
+      }
+    },
+    [fetchMediaForModule, showUnlockNotice]
+  );
+
+  useEffect(() => {
+    void loadDashboard();
+  }, [loadDashboard]);
+
+  // Real-time serverless unlock sync (version check every 4s while visible + focus/visibility/online events)
+  useEffect(() => {
+    const checkSync = async () => {
+      if (document.visibilityState !== 'visible' || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+        return;
+      }
+      if (!syncVersionsRef.current || refreshingRef.current) return;
+      try {
+        const status = await apiRequest<{
+          unlockVersion: number;
+          curriculumVersion: number;
+          status: string;
+        }>('/api/student/sync-status');
+
+        if (
+          status.unlockVersion !== syncVersionsRef.current.unlockVersion ||
+          status.curriculumVersion !== syncVersionsRef.current.curriculumVersion
+        ) {
+          await loadDashboard({ silent: true });
+        }
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          onSessionExpiredRef.current?.();
+        }
+      }
+    };
+
+    const intervalId = window.setInterval(() => {
+      void checkSync();
+    }, 4000);
+
+    const onFocusOrOnline = () => {
+      void checkSync();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void checkSync();
+      }
+    };
+
+    window.addEventListener('focus', onFocusOrOnline);
+    window.addEventListener('online', onFocusOrOnline);
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', onFocusOrOnline);
+      window.removeEventListener('online', onFocusOrOnline);
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (noticeTimerRef.current) {
+        window.clearTimeout(noticeTimerRef.current);
+      }
+    };
+  }, [loadDashboard]);
 
   const enteredCourse = useMemo(
     () => courses.find((c) => c.id === enteredCourseId) || null,
@@ -132,25 +310,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
     setStage({ kind: 'lesson', moduleId: mod.id });
     setMobilePane('stage');
     setLessonTab('overview');
-    setMediaTicket(null);
-    setMaterialTicket(null);
-    setMediaError(null);
-    if (mod.locked) return;
-
-    setLoadingMedia(true);
-    try {
-      const ticket = await apiRequest(`/api/drive/ticket/${mod.id}/video`);
-      setMediaTicket(ticket);
-
-      if (mod.hasMaterial) {
-        const mTicket = await apiRequest(`/api/drive/ticket/${mod.id}/material`);
-        setMaterialTicket(mTicket);
-      }
-    } catch (err: any) {
-      setMediaError(err?.message || 'Unable to authorize Restricted lesson stream.');
-    } finally {
-      setLoadingMedia(false);
-    }
+    await fetchMediaForModule(mod);
   };
 
   const openQuizStage = (quiz: CourseQuiz) => {
@@ -253,6 +413,27 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
 
   return (
     <div className="space-y-6">
+      {unlockNotice && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-20 md:bottom-6 end-4 sm:end-6 z-50 max-w-sm rounded-xl border border-emerald-200 dark:border-emerald-700/70 bg-white/95 dark:bg-slate-900/95 shadow-lg backdrop-blur-md px-4 py-3 flex items-start gap-3"
+        >
+          <Unlock className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+          <div className="min-w-0 flex-1">
+            <p className="text-xs font-bold text-slate-900 dark:text-white">{t.unlockToastTitle}</p>
+            <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5 break-words">{unlockNotice}</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setUnlockNotice(null)}
+            aria-label={t.dismissToastAria}
+            className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 p-0.5 shrink-0 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
       {activeTab === 'courses' && !enteredCourse && (
         <>
           {/* Welcome & Resume Learning Banner */}

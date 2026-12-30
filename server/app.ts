@@ -85,10 +85,123 @@ interface AuthenticatedRequest extends Request {
   sessionCtx?: SessionContext;
 }
 
+const SESSION_COOKIE_NAME = 'nuera_session';
+const SHORT_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const STAY_LOGGED_IN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+function parseCookieHeader(header: string | undefined): Record<string, string> {
+  const cookies: Record<string, string> = {};
+  if (!header) return cookies;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const name = part.slice(0, idx).trim();
+    const rawVal = part.slice(idx + 1).trim();
+    try {
+      cookies[name] = decodeURIComponent(rawVal);
+    } catch {
+      cookies[name] = rawVal;
+    }
+  }
+  return cookies;
+}
+
+function isSecureRequest(req: Request): boolean {
+  if (req.secure) return true;
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  if (proto === 'https') return true;
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(':')[0].toLowerCase();
+  return host !== 'localhost' && host !== '127.0.0.1';
+}
+
+function setSessionCookie(req: Request, res: Response, rawToken: string, maxAgeMs: number): void {
+  const maxAgeSeconds = Math.max(0, Math.floor(maxAgeMs / 1000));
+  const secure = isSecureRequest(req);
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${maxAgeSeconds}`,
+    ...(secure ? ['Secure', 'SameSite=None', 'Partitioned'] : ['SameSite=Lax']),
+  ];
+  res.append('Set-Cookie', attrs.join('; '));
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  const secure = isSecureRequest(req);
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=0',
+    ...(secure ? ['Secure', 'SameSite=None', 'Partitioned'] : ['SameSite=Lax']),
+  ];
+  res.append('Set-Cookie', attrs.join('; '));
+}
+
 function getBearerToken(req: Request): string | null {
   const header = req.headers.authorization;
   if (!header || !header.startsWith('Bearer ')) return null;
-  return header.slice(7).trim();
+  const token = header.slice(7).trim();
+  return token || null;
+}
+
+function getCookieToken(req: Request): string | null {
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const token = cookies[SESSION_COOKIE_NAME];
+  return token && token.length >= 16 ? token : null;
+}
+
+function getSessionToken(req: Request): { token: string; source: 'bearer' | 'cookie' } | null {
+  const bearer = getBearerToken(req);
+  if (bearer) return { token: bearer, source: 'bearer' };
+  const cookie = getCookieToken(req);
+  if (cookie) return { token: cookie, source: 'cookie' };
+  return null;
+}
+
+function isOriginAllowedForCookie(req: Request): boolean {
+  const originHeader = req.get('origin');
+  const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+
+  if (originHeader) {
+    try {
+      const originHost = new URL(originHeader).host.toLowerCase();
+      if (expectedHost && originHost === expectedHost) return true;
+      return false;
+    } catch {
+      return false;
+    }
+  }
+  return req.get('x-requested-with') === 'NuEra';
+}
+
+function resolveSessionTtlMs(stayLoggedIn: unknown): { ttlMs: number; persistent: boolean } {
+  if (stayLoggedIn === true) {
+    return { ttlMs: STAY_LOGGED_IN_TTL_MS, persistent: true };
+  }
+  return { ttlMs: SHORT_SESSION_TTL_MS, persistent: false };
+}
+
+async function bumpStudentUnlockVersion(studentId: string): Promise<number> {
+  const version = Date.now();
+  await firestore
+    .collection(COLLECTIONS.students)
+    .doc(studentId)
+    .set({ unlockVersion: version }, { merge: true });
+  return version;
+}
+
+async function bumpCurriculumVersion(): Promise<number> {
+  const version = Date.now();
+  await firestore
+    .collection(COLLECTIONS.serverConfig)
+    .doc('curriculum_meta')
+    .set({ curriculumVersion: version }, { merge: true });
+  return version;
 }
 
 async function loadSession(rawToken: string): Promise<SessionContext | null> {
@@ -146,14 +259,26 @@ async function loadSession(rawToken: string): Promise<SessionContext | null> {
 }
 
 function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
-  const token = getBearerToken(req);
-  if (!token) {
+  const auth = getSessionToken(req);
+  if (!auth) {
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
-  loadSession(token)
+
+  // Enforce CSRF protection on state-changing requests authenticated via cookie
+  if (
+    auth.source === 'cookie' &&
+    ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase()) &&
+    !isOriginAllowedForCookie(req)
+  ) {
+    res.status(403).json({ error: 'Cross-origin request blocked.' });
+    return;
+  }
+
+  loadSession(auth.token)
     .then((ctx) => {
       if (!ctx) {
+        if (auth.source === 'cookie') clearSessionCookie(req, res);
         res.status(401).json({ error: 'Session expired. Please sign in again.' });
         return;
       }
@@ -246,7 +371,7 @@ app.post(
       return;
     }
 
-    const { fullName, email, password } = req.body ?? {};
+    const { fullName, email, password, stayLoggedIn } = req.body ?? {};
     if (
       typeof fullName !== 'string' ||
       typeof email !== 'string' ||
@@ -274,13 +399,19 @@ app.post(
 
     const { rawToken, tokenHash } = generateSessionToken();
     const now = Date.now();
+    const { ttlMs, persistent } = resolveSessionTtlMs(stayLoggedIn);
     await firestore.collection(COLLECTIONS.sessions).doc(tokenHash).set({
       userId: 'admin_1',
       role: 'admin',
       email: normalizedEmail,
-      expiresAt: now + 12 * 60 * 60 * 1000,
+      expiresAt: now + ttlMs,
       createdAt: now,
     });
+    if (persistent) {
+      setSessionCookie(req, res, rawToken, ttlMs);
+    } else {
+      clearSessionCookie(req, res);
+    }
 
     res.json({
       token: rawToken,
@@ -299,7 +430,8 @@ app.post(
   '/api/auth/login',
   asyncHandler(async (req, res) => {
     const clientIp = req.ip || 'unknown';
-    const { role, username, password } = req.body ?? {};
+    const { role, username, password, stayLoggedIn } = req.body ?? {};
+    const { ttlMs, persistent } = resolveSessionTtlMs(stayLoggedIn);
     if (
       (role !== 'admin' && role !== 'student') ||
       typeof username !== 'string' ||
@@ -373,9 +505,14 @@ app.post(
         userId: 'admin_1',
         role: 'admin',
         email: resolvedEmail,
-        expiresAt: now + 12 * 60 * 60 * 1000,
+        expiresAt: now + ttlMs,
         createdAt: now,
       });
+      if (persistent) {
+        setSessionCookie(req, res, rawToken, ttlMs);
+      } else {
+        clearSessionCookie(req, res);
+      }
 
       res.json({
         token: rawToken,
@@ -425,9 +562,14 @@ app.post(
     await firestore.collection(COLLECTIONS.sessions).doc(tokenHash).set({
       userId: studentDoc.id,
       role: 'student',
-      expiresAt: now + 12 * 60 * 60 * 1000,
+      expiresAt: now + ttlMs,
       createdAt: now,
     });
+    if (persistent) {
+      setSessionCookie(req, res, rawToken, ttlMs);
+    } else {
+      clearSessionCookie(req, res);
+    }
 
     res.json({
       token: rawToken,
@@ -446,7 +588,8 @@ app.post(
   '/api/auth/google',
   asyncHandler(async (req, res) => {
     const clientIp = req.ip || 'unknown';
-    const { idToken, role } = req.body ?? {};
+    const { idToken, role, stayLoggedIn } = req.body ?? {};
+    const { ttlMs, persistent } = resolveSessionTtlMs(stayLoggedIn);
     if ((role !== 'admin' && role !== 'student') || typeof idToken !== 'string' || idToken.length < 20) {
       res.status(400).json({ error: 'Valid Google sign-in token and portal role are required.' });
       return;
@@ -487,9 +630,14 @@ app.post(
         userId: 'admin_1',
         role: 'admin',
         email: googleEmail,
-        expiresAt: now + 12 * 60 * 60 * 1000,
+        expiresAt: now + ttlMs,
         createdAt: now,
       });
+      if (persistent) {
+        setSessionCookie(req, res, rawToken, ttlMs);
+      } else {
+        clearSessionCookie(req, res);
+      }
 
       res.json({
         token: rawToken,
@@ -552,9 +700,14 @@ app.post(
     await firestore.collection(COLLECTIONS.sessions).doc(tokenHash).set({
       userId: studentDoc.id,
       role: 'student',
-      expiresAt: now + 12 * 60 * 60 * 1000,
+      expiresAt: now + ttlMs,
       createdAt: now,
     });
+    if (persistent) {
+      setSessionCookie(req, res, rawToken, ttlMs);
+    } else {
+      clearSessionCookie(req, res);
+    }
 
     res.json({
       token: rawToken,
@@ -570,6 +723,7 @@ app.post(
 );
 
 app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
   const ctx = req.sessionCtx!;
   res.json({
     user: {
@@ -585,10 +739,19 @@ app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) 
 app.post(
   '/api/auth/logout',
   asyncHandler(async (req, res) => {
-    const token = getBearerToken(req);
-    if (token) {
-      await firestore.collection(COLLECTIONS.sessions).doc(hashToken(token)).delete();
+    const bearer = getBearerToken(req);
+    const cookie = getCookieToken(req);
+    if (cookie && !bearer && !isOriginAllowedForCookie(req)) {
+      res.status(403).json({ error: 'Cross-origin request blocked.' });
+      return;
     }
+    const tokens = new Set<string>();
+    if (bearer) tokens.add(bearer);
+    if (cookie) tokens.add(cookie);
+    for (const token of tokens) {
+      await firestore.collection(COLLECTIONS.sessions).doc(hashToken(token)).delete().catch(() => {});
+    }
+    clearSessionCookie(req, res);
     res.json({ ok: true });
   })
 );
@@ -798,6 +961,7 @@ app.post(
       passwordHash,
       passwordEncrypted,
       status: 'active',
+      unlockVersion: Date.now(),
       createdAt: nowIso,
     };
     if (normalizedEmail) {
@@ -870,7 +1034,7 @@ app.patch(
       res.status(409).json({ error: 'Another student account is already linked to this Gmail address.' });
       return;
     }
-    await studentRef.update({ email: normalizedEmail });
+    await studentRef.update({ email: normalizedEmail, unlockVersion: Date.now() });
 
     res.json({ ok: true, email: normalizedEmail });
   })
@@ -924,7 +1088,7 @@ app.patch(
       res.status(404).json({ error: 'Student not found.' });
       return;
     }
-    await studentRef.update({ status });
+    await studentRef.update({ status, unlockVersion: Date.now() });
     if (status === 'suspended') {
       await deleteCollectionMatches(COLLECTIONS.sessions, 'userId', studentId);
     }
@@ -971,6 +1135,11 @@ app.post(
         }
       }
     }
+    batch.set(
+      firestore.collection(COLLECTIONS.students).doc(studentId),
+      { unlockVersion: Date.now() },
+      { merge: true }
+    );
     await batch.commit();
 
     const updatedSnap = await firestore
@@ -1107,6 +1276,7 @@ app.post(
       createdAt: nowIso,
     });
 
+    await bumpCurriculumVersion().catch(() => {});
     res.status(201).json({ id });
   })
 );
@@ -1153,6 +1323,7 @@ app.put(
       certificateConfig: safeCertConfig,
     });
 
+    await bumpCurriculumVersion().catch(() => {});
     res.json({ ok: true });
   })
 );
@@ -1211,6 +1382,7 @@ app.post(
       durationMinutes: Math.max(5, Math.min(300, Number(durationMinutes) || 25)),
     });
 
+    await bumpCurriculumVersion().catch(() => {});
     res.status(201).json({ id: modId });
   })
 );
@@ -1268,6 +1440,7 @@ app.put(
       durationMinutes: Math.max(5, Math.min(300, Number(durationMinutes) || 25)),
     });
 
+    await bumpCurriculumVersion().catch(() => {});
     res.json({ ok: true });
   })
 );
@@ -1282,6 +1455,7 @@ app.delete(
       deleteCollectionMatches(COLLECTIONS.studentModuleUnlocks, 'moduleId', moduleId),
       deleteCollectionMatches(COLLECTIONS.moduleCompletions, 'moduleId', moduleId),
     ]);
+    await bumpCurriculumVersion().catch(() => {});
     res.json({ ok: true });
   })
 );
@@ -1314,6 +1488,7 @@ app.post(
       questions: sanitizedQuestions,
     });
 
+    await bumpCurriculumVersion().catch(() => {});
     res.status(201).json({ id: quizId });
   })
 );
@@ -1325,6 +1500,7 @@ app.delete(
     const { quizId } = req.params;
     await firestore.collection(COLLECTIONS.quizzes).doc(quizId).delete();
     await deleteCollectionMatches(COLLECTIONS.quizAttempts, 'quizId', quizId);
+    await bumpCurriculumVersion().catch(() => {});
     res.json({ ok: true });
   })
 );
@@ -1396,18 +1572,55 @@ app.get(
 // ==========================================
 
 app.get(
+  '/api/student/sync-status',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const ctx = req.sessionCtx!;
+    const metaRef = firestore.collection(COLLECTIONS.serverConfig).doc('curriculum_meta');
+    if (ctx.role === 'admin') {
+      const metaSnap = await metaRef.get();
+      const curriculumVersion = Number(metaSnap.exists ? metaSnap.data()?.curriculumVersion : 0) || 0;
+      res.json({ unlockVersion: 0, curriculumVersion, status: 'active' });
+      return;
+    }
+
+    const [studentSnap, metaSnap] = await Promise.all([
+      firestore.collection(COLLECTIONS.students).doc(ctx.userId).get(),
+      metaRef.get(),
+    ]);
+    if (!studentSnap.exists) {
+      res.status(401).json({ error: 'Student account is unavailable.' });
+      return;
+    }
+    const studentData = studentSnap.data() as { status?: string; unlockVersion?: number };
+    if (studentData.status !== 'active') {
+      res.status(401).json({ error: 'This student account is currently suspended.' });
+      return;
+    }
+    const unlockVersion = Number(studentData.unlockVersion) || 0;
+    const curriculumVersion = Number(metaSnap.exists ? metaSnap.data()?.curriculumVersion : 0) || 0;
+    res.json({ unlockVersion, curriculumVersion, status: studentData.status });
+  })
+);
+
+app.get(
   '/api/student/dashboard',
   requireAuth,
   asyncHandler(async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     await seedInitialCurriculum().catch(() => {});
     const ctx = req.sessionCtx!;
     const isAdminPreview = ctx.role === 'admin';
 
-    const [coursesSnap, modulesSnap, quizzesSnap] = await Promise.all([
+    const [coursesSnap, modulesSnap, quizzesSnap, metaSnap] = await Promise.all([
       firestore.collection(COLLECTIONS.courses).where('isPublished', '==', true).limit(100).get(),
       firestore.collection(COLLECTIONS.modules).orderBy('orderIndex', 'asc').get(),
       firestore.collection(COLLECTIONS.quizzes).get(),
+      firestore.collection(COLLECTIONS.serverConfig).doc('curriculum_meta').get(),
     ]);
+    const curriculumVersion = Number(metaSnap.exists ? metaSnap.data()?.curriculumVersion : 0) || 0;
+    let unlockVersion = 0;
 
     const courses = coursesSnap.docs
       .map<Record<string, any> & { id: string }>((d) => ({ ...(d.data() as Record<string, any>), id: d.id }))
@@ -1427,13 +1640,15 @@ app.get(
     let certificates: Array<Record<string, any> & { id: string }> = [];
 
     if (!isAdminPreview) {
-      const [unlocksSnap, completionsSnap, attemptsSnap, certsSnap] = await Promise.all([
+      const [studentSnap, unlocksSnap, completionsSnap, attemptsSnap, certsSnap] = await Promise.all([
+        firestore.collection(COLLECTIONS.students).doc(ctx.userId).get(),
         firestore.collection(COLLECTIONS.studentModuleUnlocks).where('studentId', '==', ctx.userId).get(),
         firestore.collection(COLLECTIONS.moduleCompletions).where('studentId', '==', ctx.userId).get(),
         firestore.collection(COLLECTIONS.quizAttempts).where('studentId', '==', ctx.userId).get(),
         firestore.collection(COLLECTIONS.certificates).where('studentId', '==', ctx.userId).get(),
       ]);
 
+      unlockVersion = Number(studentSnap.exists ? studentSnap.data()?.unlockVersion : 0) || 0;
       for (const u of unlocksSnap.docs) unlockSet.add((u.data() as { moduleId: string }).moduleId);
       for (const c of completionsSnap.docs) completedSet.add((c.data() as { moduleId: string }).moduleId);
       attempts = attemptsSnap.docs
@@ -1551,6 +1766,7 @@ app.get(
     });
 
     res.json({
+      syncVersions: { unlockVersion, curriculumVersion },
       courses: hydratedCourses,
       certificates: certificates.map((cert) => {
         const course = courseById.get(cert.courseId);

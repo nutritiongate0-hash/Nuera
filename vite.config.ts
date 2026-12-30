@@ -23,6 +23,8 @@ export default defineConfig(() => {
           'pwa-maskable-512x512.png',
           'nuera-logo.png',
           'nuera-logo-dark-bg.png',
+          'nuera-wordmark.png',
+          'nuera-wordmark-dark-bg.png',
           'nuera-mark.png',
           'nuera-mark-light.png',
           'og-image.png',

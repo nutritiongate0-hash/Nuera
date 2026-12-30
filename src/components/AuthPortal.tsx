@@ -28,6 +28,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ onAuthenticated }) => {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [stayLoggedIn, setStayLoggedIn] = useState(false);
 
   // Certificate public verifier
   const [showVerifier, setShowVerifier] = useState(false);
@@ -55,7 +56,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ onAuthenticated }) => {
     try {
       const res = await apiRequest<{ token: string; user: AuthUser }>('/api/auth/admin-setup', {
         method: 'POST',
-        body: JSON.stringify({ fullName: setupName, email: setupEmail, password: setupPassword }),
+        body: JSON.stringify({ fullName: setupName, email: setupEmail, password: setupPassword, stayLoggedIn }),
       });
       setAuthToken(res.token);
       onAuthenticated(res.user);
@@ -73,7 +74,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ onAuthenticated }) => {
     try {
       const res = await apiRequest<{ token: string; user: AuthUser }>('/api/auth/login', {
         method: 'POST',
-        body: JSON.stringify({ role, username, password }),
+        body: JSON.stringify({ role, username, password, stayLoggedIn }),
       });
       setAuthToken(res.token);
       onAuthenticated(res.user);
@@ -91,7 +92,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ onAuthenticated }) => {
       const { idToken } = await signInWithGoogleAccount();
       const res = await apiRequest<{ token: string; user: AuthUser }>('/api/auth/google', {
         method: 'POST',
-        body: JSON.stringify({ idToken, role }),
+        body: JSON.stringify({ idToken, role, stayLoggedIn }),
       });
       setAuthToken(res.token);
       onAuthenticated(res.user);
@@ -168,12 +169,19 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ onAuthenticated }) => {
               <NuEraLogo size={84} showWordmark={false} />
             </div>
 
-            <div
-              dir="ltr"
-              className="mt-4 sm:mt-5 font-brand-latin text-2xl sm:text-3xl font-extrabold tracking-tight leading-none"
-            >
-              <span className="text-[#007B8A] dark:text-[#22D3EE]">Nu</span>
-              <span className="text-[#1B0684] dark:text-indigo-300">Era</span>
+            <div dir="ltr" className="mt-4 sm:mt-5 flex items-center justify-center select-none">
+              <img
+                src="/nuera-wordmark.png"
+                alt="NuEra"
+                referrerPolicy="no-referrer"
+                className="h-8 sm:h-10 w-auto object-contain dark:hidden"
+              />
+              <img
+                src="/nuera-wordmark-dark-bg.png"
+                alt="NuEra"
+                referrerPolicy="no-referrer"
+                className="h-8 sm:h-10 w-auto object-contain hidden dark:block"
+              />
             </div>
 
             <h1 dir="ltr" className="mt-5 sm:mt-7 font-brand-latin tracking-tight text-center text-balance">
@@ -437,6 +445,16 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ onAuthenticated }) => {
                     </button>
                   </div>
                 </div>
+
+                <label className="inline-flex items-center gap-2.5 text-xs font-medium text-slate-700 dark:text-slate-300 select-none cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={stayLoggedIn}
+                    onChange={(e) => setStayLoggedIn(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300 dark:border-slate-600 accent-[#081C54] dark:accent-teal-500 cursor-pointer"
+                  />
+                  <span>{t.stayLoggedIn}</span>
+                </label>
 
                 {error && (
                   <div className="rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">

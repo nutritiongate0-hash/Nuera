@@ -9,6 +9,15 @@ export function getAuthToken(): string | null {
   return sessionToken;
 }
 
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
 export async function apiRequest<T = any>(
   path: string,
   options: RequestInit & { tokenOverride?: string } = {}
@@ -16,6 +25,9 @@ export async function apiRequest<T = any>(
   const headers = new Headers(options.headers);
   if (!headers.has('Content-Type') && !(options.body instanceof FormData)) {
     headers.set('Content-Type', 'application/json');
+  }
+  if (!headers.has('X-Requested-With')) {
+    headers.set('X-Requested-With', 'NuEra');
   }
   const activeToken = options.tokenOverride ?? sessionToken;
   if (activeToken) {
@@ -25,6 +37,7 @@ export async function apiRequest<T = any>(
   const res = await fetch(path, {
     ...options,
     headers,
+    credentials: 'include',
   });
 
   const contentType = res.headers.get('content-type') || '';
@@ -39,7 +52,7 @@ export async function apiRequest<T = any>(
     } else if (res.status === 404 && path.startsWith('/api/')) {
       msg = 'Backend API (/api) was not found on this host. Make sure the Node.js server is running alongside the frontend.';
     }
-    throw new Error(msg);
+    throw new ApiError(msg, res.status);
   }
   if (path.startsWith('/api/') && !contentType.includes('application/json')) {
     throw new Error(

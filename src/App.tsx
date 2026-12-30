@@ -23,6 +23,7 @@ import type { AuthUser } from './types';
 
 export default function App() {
   const [user, setUser] = useState<AuthUser | null>(null);
+  const [checkingSession, setCheckingSession] = useState(true);
   const [darkMode, setDarkMode] = useState(false);
   const [adminTab, setAdminTab] = useState<'overview' | 'courses' | 'students' | 'forum'>('overview');
   const [studentTab, setStudentTab] = useState<'courses' | 'certifications' | 'forum'>('courses');
@@ -39,12 +40,49 @@ export default function App() {
     return () => unsub();
   }, []);
 
+  useEffect(() => {
+    let active = true;
+    apiRequest<{ user: AuthUser }>('/api/auth/me')
+      .then((res) => {
+        if (active && res?.user) {
+          setUser(res.user);
+        }
+      })
+      .catch(() => {
+        // No persistent session cookie present or session expired
+      })
+      .finally(() => {
+        if (active) setCheckingSession(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleSessionExpired = () => {
+    setAuthToken(null);
+    setUser(null);
+  };
+
   const handleLogout = async () => {
     await apiRequest('/api/auth/logout', { method: 'POST' }).catch(() => {});
     await disconnectGoogleDrive().catch(() => {});
     setAuthToken(null);
     setUser(null);
   };
+
+  if (checkingSession) {
+    return (
+      <div className="relative min-h-screen flex flex-col items-center justify-center px-4">
+        <IdentityBackdrop />
+        <div className="relative z-10 flex flex-col items-center gap-4">
+          <NuEraLogo size={42} />
+          <p className="text-xs font-medium text-slate-600 dark:text-slate-300">{t.restoringSession}</p>
+        </div>
+        <OfflineIndicator />
+      </div>
+    );
+  }
 
   if (!user) {
     return (
@@ -150,6 +188,7 @@ export default function App() {
             user={user}
             activeTab={studentTab}
             onOpenCertifications={() => setStudentTab('certifications')}
+            onSessionExpired={handleSessionExpired}
           />
         )}
       </main>

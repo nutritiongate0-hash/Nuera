@@ -119,6 +119,9 @@ const EN_STRINGS = {
   authErrAdminSetup: 'Unable to configure administrator account.',
   authErrSignIn: 'Sign in failed.',
   authErrGoogle: 'Google sign-in failed.',
+  stayLoggedIn: 'Stay logged in',
+  stayLoggedInHint: 'Keep me signed in on this device for 30 days',
+  restoringSession: 'Restoring your session...',
 
   // StudentDashboard
   loadingWorkspace: 'Loading your NuEra learning workspace...',
@@ -194,6 +197,11 @@ const EN_STRINGS = {
   nextUpLabel: 'Next up:',
   totalCertsEarned: 'Total Credentials',
   totalCeAwarded: 'Total CE Awarded',
+  unlockToastTitle: 'Access Updated',
+  unlockToastSingle: (title: string) => `Unlocked: ${title}`,
+  unlockToastMultiple: (count: number) => `${count} new modules unlocked and ready to view.`,
+  unlockToastQuizReady: (title: string) => `Assessment unlocked: ${title}`,
+  dismissToastAria: 'Dismiss notification',
 
   // QuizEngine
   boardFinalExam: 'Board Certification Final Exam',
@@ -581,6 +589,9 @@ const AR_STRINGS: typeof EN_STRINGS = {
   authErrAdminSetup: 'تعذر إعداد حساب المدير.',
   authErrSignIn: 'فشل تسجيل الدخول.',
   authErrGoogle: 'فشل تسجيل الدخول عبر Google.',
+  stayLoggedIn: 'البقاء مسجلاً للدخول',
+  stayLoggedInHint: 'أبقِني مسجلاً للدخول على هذا الجهاز لمدة 30 يوماً',
+  restoringSession: 'جاري استعادة جلستك...',
 
   // StudentDashboard
   loadingWorkspace: 'جاري تحميل مساحة التعلم الخاصة بك في NuEra...',
@@ -656,6 +667,11 @@ const AR_STRINGS: typeof EN_STRINGS = {
   nextUpLabel: 'التالي:',
   totalCertsEarned: 'إجمالي الشهادات',
   totalCeAwarded: 'إجمالي الساعات المعتمدة',
+  unlockToastTitle: 'تم تحديث الصلاحيات',
+  unlockToastSingle: (title: string) => `تم فتح: ${title}`,
+  unlockToastMultiple: (count: number) => `تم فتح ${count} وحدات جديدة وأصبحت جاهزة للمشاهدة.`,
+  unlockToastQuizReady: (title: string) => `تم فتح التقييم: ${title}`,
+  dismissToastAria: 'إغلاق الإشعار',
 
   // QuizEngine
   boardFinalExam: 'الامتحان النهائي لشهادة البورد',

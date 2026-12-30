@@ -184,12 +184,9 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ onAuthenticated }) => {
               />
             </div>
 
-            <h1 dir="ltr" className="mt-5 sm:mt-7 font-brand-latin tracking-tight text-center text-balance">
-              <span className="block text-base sm:text-xl font-normal tracking-[0.04em] text-slate-600 dark:text-slate-300">
-                Welcome to a
-              </span>
-              <span className="mt-1.5 block text-2xl sm:text-4xl lg:text-[2.6rem] font-extrabold leading-[1.15] bg-gradient-to-r from-[#007B8A] via-[#2268FF] to-[#1B0684] dark:from-[#00E5D4] dark:via-[#60A5FA] dark:to-[#A5B4FC] bg-clip-text text-transparent">
-                new era of nutrition
+            <h1 dir="ltr" className="mt-4 sm:mt-5 font-brand-latin text-center">
+              <span className="inline-block whitespace-nowrap text-[0.95rem] sm:text-lg lg:text-xl font-bold tracking-[0.02em] leading-tight bg-gradient-to-r from-[#007B8A] via-[#2268FF] to-[#1B0684] dark:from-[#00E5D4] dark:via-[#60A5FA] dark:to-[#A5B4FC] bg-clip-text text-transparent">
+                Knowledge For What&apos;s Next
               </span>
             </h1>
           </div>

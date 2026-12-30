@@ -1201,6 +1201,7 @@ app.get(
           email: s.email || null,
           credentialTier: s.credentialTier,
           assignedPassword: s.passwordEncrypted ? decryptCredential(s.passwordEncrypted, vaultKey) : null,
+          passwordUpdatedAt: s.passwordUpdatedAt || null,
           status: s.status,
           createdAt: s.createdAt,
           unlockedModuleIds: unlockMap.get(docSnap.id) || []
@@ -1954,6 +1955,136 @@ app.get(
         };
       })
     });
+  })
+);
+app.get(
+  "/api/student/profile",
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const ctx = req.sessionCtx;
+    if (ctx.role === "admin") {
+      const adminSnap = await firestore.collection(COLLECTIONS.adminAuth).doc("admin_1").get();
+      const adminData = adminSnap.exists ? adminSnap.data() : void 0;
+      res.json({
+        profile: {
+          id: ctx.userId,
+          fullName: adminData?.fullName || ctx.fullName,
+          phone: ctx.username,
+          email: adminData?.email || ctx.username,
+          credentialTier: ctx.credentialTier,
+          status: "active",
+          createdAt: adminData?.createdAt || null,
+          passwordUpdatedAt: null,
+          role: "admin"
+        },
+        completions: [],
+        quizAttempts: []
+      });
+      return;
+    }
+    const [studentSnap, completionsSnap, attemptsSnap] = await Promise.all([
+      firestore.collection(COLLECTIONS.students).doc(ctx.userId).get(),
+      firestore.collection(COLLECTIONS.moduleCompletions).where("studentId", "==", ctx.userId).get(),
+      firestore.collection(COLLECTIONS.quizAttempts).where("studentId", "==", ctx.userId).get()
+    ]);
+    if (!studentSnap.exists) {
+      res.status(404).json({ error: "Student profile not found." });
+      return;
+    }
+    const student = studentSnap.data();
+    const completions = completionsSnap.docs.map((d) => {
+      const data = d.data();
+      return { moduleId: data.moduleId, completedAt: data.completedAt };
+    }).sort((a, b) => String(b.completedAt || "").localeCompare(String(a.completedAt || "")));
+    const quizAttempts = attemptsSnap.docs.map((d) => {
+      const data = d.data();
+      return {
+        quizId: data.quizId,
+        courseId: data.courseId,
+        score: data.score,
+        passed: Boolean(data.passed),
+        submittedAt: data.submittedAt
+      };
+    }).sort((a, b) => String(b.submittedAt || "").localeCompare(String(a.submittedAt || "")));
+    res.json({
+      profile: {
+        id: studentSnap.id,
+        fullName: student.fullName,
+        phone: student.phone,
+        email: student.email || null,
+        credentialTier: student.credentialTier,
+        status: student.status,
+        createdAt: student.createdAt || null,
+        passwordUpdatedAt: student.passwordUpdatedAt || null,
+        role: "student"
+      },
+      completions,
+      quizAttempts
+    });
+  })
+);
+app.post(
+  "/api/student/change-password",
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const ctx = req.sessionCtx;
+    if (ctx.role !== "student") {
+      res.status(403).json({ error: "Administrator passwords can be updated inside Admin Studio \u2192 Overview." });
+      return;
+    }
+    if (!checkRateLimit(`pwchange:${ctx.userId}`, 10, 15 * 60 * 1e3)) {
+      res.status(429).json({ error: "Too many password change attempts. Please wait 15 minutes." });
+      return;
+    }
+    const { currentPassword, newPassword } = req.body ?? {};
+    if (typeof currentPassword !== "string" || typeof newPassword !== "string") {
+      res.status(400).json({ error: "Current password and new password are required." });
+      return;
+    }
+    if (newPassword.length < 8 || newPassword.length > 128) {
+      res.status(400).json({ error: "New password must be between 8 and 128 characters." });
+      return;
+    }
+    const studentRef = firestore.collection(COLLECTIONS.students).doc(ctx.userId);
+    const studentSnap = await studentRef.get();
+    if (!studentSnap.exists) {
+      res.status(404).json({ error: "Student account not found." });
+      return;
+    }
+    const student = studentSnap.data();
+    if (student.status !== "active") {
+      res.status(401).json({ error: "This student account is currently suspended." });
+      return;
+    }
+    if (!verifyPassword(currentPassword, student.passwordHash)) {
+      res.status(401).json({ error: "Your current password is incorrect." });
+      return;
+    }
+    if (currentPassword === newPassword) {
+      res.status(400).json({ error: "Choose a new password that differs from your current password." });
+      return;
+    }
+    const vaultKey = await getCredentialVaultKey();
+    const passwordHash = hashPassword(newPassword);
+    const passwordEncrypted = encryptCredential(newPassword, vaultKey);
+    const passwordUpdatedAt = (/* @__PURE__ */ new Date()).toISOString();
+    await studentRef.update({
+      passwordHash,
+      passwordEncrypted,
+      passwordUpdatedAt
+    });
+    const sessionsSnap = await firestore.collection(COLLECTIONS.sessions).where("userId", "==", ctx.userId).get();
+    if (!sessionsSnap.empty) {
+      const batch = firestore.batch();
+      for (const sDoc of sessionsSnap.docs) {
+        if (sDoc.id !== ctx.tokenHash) {
+          batch.delete(sDoc.ref);
+        }
+      }
+      await batch.commit();
+    }
+    res.json({ ok: true, passwordUpdatedAt });
   })
 );
 app.post(

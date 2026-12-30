@@ -2385,12 +2385,19 @@ export const AdminStudio: React.FC<AdminStudioProps> = ({ user, activeTab, onNav
                           {t.assignedSecurityPass}
                         </p>
                         {selectedStudent.assignedPassword ? (
-                          <p
-                            dir="ltr"
-                            className="font-mono-num text-sm font-bold text-slate-900 dark:text-teal-300 break-all select-all text-start"
-                          >
-                            {selectedStudent.assignedPassword}
-                          </p>
+                          <div className="space-y-0.5">
+                            <p
+                              dir="ltr"
+                              className="font-mono-num text-sm font-bold text-slate-900 dark:text-teal-300 break-all select-all text-start"
+                            >
+                              {selectedStudent.assignedPassword}
+                            </p>
+                            {selectedStudent.passwordUpdatedAt && (
+                              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                                {t.pwUpdatedAtPrefix}: {formatDate(selectedStudent.passwordUpdatedAt)}
+                              </p>
+                            )}
+                          </div>
                         ) : (
                           <p className="text-xs text-slate-500 dark:text-slate-400">{t.legacyPassHint}</p>
                         )}

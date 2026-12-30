@@ -7,6 +7,7 @@ import {
   MessageSquare,
   Moon,
   Sun,
+  User,
   Users,
 } from 'lucide-react';
 import { AuthPortal } from './components/AuthPortal';
@@ -26,7 +27,7 @@ export default function App() {
   const [checkingSession, setCheckingSession] = useState(true);
   const [darkMode, setDarkMode] = useState(false);
   const [adminTab, setAdminTab] = useState<'overview' | 'courses' | 'students' | 'forum'>('overview');
-  const [studentTab, setStudentTab] = useState<'courses' | 'certifications' | 'forum'>('courses');
+  const [studentTab, setStudentTab] = useState<'courses' | 'certifications' | 'forum' | 'profile'>('courses');
   const { t } = useLanguage();
 
   useEffect(() => {
@@ -104,6 +105,7 @@ export default function App() {
     { id: 'courses' as const, label: t.navCourses, icon: BookOpen },
     { id: 'certifications' as const, label: t.navCertifications, icon: Award },
     { id: 'forum' as const, label: t.navPeerForum, icon: MessageSquare },
+    { id: 'profile' as const, label: t.navProfile, icon: User },
   ];
 
   return (
@@ -195,9 +197,7 @@ export default function App() {
 
       {/* Mobile Bottom Navigation Bar (<= 15% sticky height, >= 44px touch targets) */}
       <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 nuera-glass-bar border-t border-white/60 dark:border-slate-800/80 pb-safe no-print">
-        <div
-          className={`grid h-16 items-center px-1 ${user.role === 'admin' ? 'grid-cols-4' : 'grid-cols-3'}`}
-        >
+        <div className="grid grid-cols-4 h-16 items-center px-1">
           {user.role === 'admin'
             ? adminNav.map((item) => {
                 const Icon = item.icon;

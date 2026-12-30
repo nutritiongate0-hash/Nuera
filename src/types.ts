@@ -83,9 +83,35 @@ export interface StudentAccount {
   email?: string | null;
   credentialTier: string;
   assignedPassword?: string | null;
+  passwordUpdatedAt?: string | null;
   status: 'active' | 'suspended';
   createdAt: string;
   unlockedModuleIds: string[];
+}
+
+export interface StudentProfileData {
+  id: string;
+  fullName: string;
+  phone: string;
+  email: string | null;
+  credentialTier: string;
+  status: 'active' | 'suspended';
+  createdAt: string | null;
+  passwordUpdatedAt: string | null;
+  role: UserRole;
+}
+
+export interface ModuleCompletionRecord {
+  moduleId: string;
+  completedAt: string;
+}
+
+export interface QuizAttemptSummary {
+  quizId: string;
+  courseId: string;
+  score: number;
+  passed: boolean;
+  submittedAt: string;
 }
 
 export interface CertificateRecord {

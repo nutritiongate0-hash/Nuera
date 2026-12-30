@@ -23,10 +23,11 @@ import { CertificateRenderer } from './CertificateRenderer';
 import { CommunityForum } from './CommunityForum';
 import { ProtectedVideoPlayer } from './ProtectedVideoPlayer';
 import { QuizEngine } from './QuizEngine';
+import { StudentProfile } from './StudentProfile';
 
 interface StudentDashboardProps {
   user: AuthUser;
-  activeTab: 'courses' | 'certifications' | 'forum';
+  activeTab: 'courses' | 'certifications' | 'forum' | 'profile';
   onOpenCertifications?: () => void;
   onSessionExpired?: () => void;
 }
@@ -1244,6 +1245,15 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       )}
 
       {activeTab === 'forum' && <CommunityForum user={user} />}
+
+      {activeTab === 'profile' && (
+        <StudentProfile
+          user={user}
+          courses={courses}
+          certificates={certificates}
+          onOpenCertifications={onOpenCertifications}
+        />
+      )}
     </div>
   );
 };

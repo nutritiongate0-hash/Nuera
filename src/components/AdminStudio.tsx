@@ -5,39 +5,27 @@ import {
   BookOpen,
   Check,
   CheckCircle2,
-  Copy,
   Eye,
   EyeOff,
   FileText,
   Film,
   FolderOpen,
   KeyRound,
-  Lock,
-  Mail,
   Pencil,
-  Phone,
   Plus,
-  Search,
-  ShieldAlert,
   Trash2,
-  Unlock,
-  UserCheck,
-  UserPlus,
   Users,
-  UserX,
   X,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import {
-  DriveAuthExpiredError,
   extractDriveFileIdFromInput,
   getDriveAccessToken,
   googleDriveSignIn,
-  grantDriveAccessToUsers,
-  revokeDriveAccessFromUsers,
 } from '../lib/driveAuth';
 import { useLanguage } from '../lib/i18n';
-import type { AuthUser, CertificateConfig, Course, CourseModule, DriveFileItem, StudentAccount } from '../types';
+import type { AuthUser, CertificateConfig, Course, CourseModule, DriveFileItem } from '../types';
+import { AdminUsersPanel } from './AdminUsersPanel';
 import { CertificateRenderer } from './CertificateRenderer';
 import { CommunityForum } from './CommunityForum';
 import { DriveBrowserModal } from './DriveBrowserModal';
@@ -61,13 +49,6 @@ const TRACK_OPTIONS = [
   'Pediatric & Maternal Nutrition',
   'Gut Microbiome & Immunology',
   'Renal & Critical Care Dietetics',
-];
-
-const CREDENTIAL_TIERS = [
-  'Clinical Dietitian (RD)',
-  'Sports Nutrition Specialist',
-  'Registered Nutritionist',
-  'Dietetic Intern / Fellow',
 ];
 
 const AdminVideoPreview: React.FC<{
@@ -98,9 +79,8 @@ const AdminVideoPreview: React.FC<{
 };
 
 export const AdminStudio: React.FC<AdminStudioProps> = ({ user, activeTab, onNavigateTab }) => {
-  const { t, isRtl, translateTrack, translateCover, translateTier, translateStatus, formatDate } = useLanguage();
+  const { t, isRtl, translateTrack, translateCover, formatDate } = useLanguage();
   const [courses, setCourses] = useState<Course[]>([]);
-  const [students, setStudents] = useState<StudentAccount[]>([]);
   const [overview, setOverview] = useState<{
     metrics: { studentsCount: number; coursesCount: number; certsCount: number; avgScore: number; totalAttempts: number };
     recentCerts: Array<Record<string, any>>;
@@ -171,27 +151,6 @@ export const AdminStudio: React.FC<AdminStudioProps> = ({ user, activeTab, onNav
   // Certificate Designer State
   const [certDraft, setCertDraft] = useState<CertificateConfig | null>(null);
 
-  // Student Directory & Provisioning State
-  const [showRegisterForm, setShowRegisterForm] = useState(false);
-  const [studentSearch, setStudentSearch] = useState('');
-  const [studentStatusFilter, setStudentStatusFilter] = useState<'all' | 'active' | 'suspended'>('all');
-  const [stuName, setStuName] = useState('');
-  const [stuPhone, setStuPhone] = useState('');
-  const [stuEmail, setStuEmail] = useState('');
-  const [stuTier, setStuTier] = useState(CREDENTIAL_TIERS[0]);
-  const [newCredentials, setNewCredentials] = useState<{
-    fullName: string;
-    phone: string;
-    email?: string | null;
-    generatedPassword: string;
-  } | null>(null);
-  const [copiedKey, setCopiedKey] = useState(false);
-  const [selectedStudentId, setSelectedStudentId] = useState<string>('');
-  const [copiedStudentPassId, setCopiedStudentPassId] = useState<string | null>(null);
-  const [editStudentEmail, setEditStudentEmail] = useState('');
-  const [savingStudentEmail, setSavingStudentEmail] = useState(false);
-  const [syncingDriveAcl, setSyncingDriveAcl] = useState(false);
-
   // Admin Login Credentials State
   const [adminFullName, setAdminFullName] = useState(user.fullName || 'Platform Administrator');
   const [adminEmail, setAdminEmail] = useState(user.username || 'nutritiongate0@gmail.com');
@@ -213,15 +172,13 @@ export const AdminStudio: React.FC<AdminStudioProps> = ({ user, activeTab, onNav
 
   const loadAll = async () => {
     try {
-      const [cRes, sRes, oRes, dRes, aRes] = await Promise.all([
+      const [cRes, oRes, dRes, aRes] = await Promise.all([
         apiRequest<{ courses: Course[] }>('/api/admin/courses'),
-        apiRequest<{ students: StudentAccount[] }>('/api/admin/students'),
         apiRequest('/api/admin/overview'),
         apiRequest<{ connected: boolean }>('/api/admin/drive-status'),
         apiRequest<{ hasSavedPassword: boolean; fullName: string; email: string }>('/api/admin/account'),
       ]);
       setCourses(cRes.courses);
-      setStudents(sRes.students);
       setOverview(oRes);
       setDriveConnected(dRes.connected || Boolean(getDriveAccessToken()));
       setHasSavedAdminPassword(aRes.hasSavedPassword);
@@ -231,9 +188,6 @@ export const AdminStudio: React.FC<AdminStudioProps> = ({ user, activeTab, onNav
       if (cRes.courses.length > 0 && !selectedCourseId) {
         setSelectedCourseId(cRes.courses[0].id);
         setCertDraft(cRes.courses[0].certificateConfig);
-      }
-      if (sRes.students.length > 0 && !selectedStudentId) {
-        setSelectedStudentId(sRes.students[0].id);
       }
     } catch (err: any) {
       setErrorMessage(err.message);
@@ -245,52 +199,12 @@ export const AdminStudio: React.FC<AdminStudioProps> = ({ user, activeTab, onNav
   }, []);
 
   const selectedCourse = courses.find((c) => c.id === selectedCourseId) || courses[0] || null;
-  const totalCurriculumModules = useMemo(
-    () => courses.reduce((sum, c) => sum + c.modules.length, 0),
-    [courses]
-  );
-
-  // Filtered students list matching username/fullName, phone (including digit-normalized), or Gmail
-  const filteredStudents = useMemo(() => {
-    const q = studentSearch.trim().toLowerCase();
-    const qDigits = q.replace(/\D/g, '');
-    return students.filter((s) => {
-      if (studentStatusFilter !== 'all' && s.status !== studentStatusFilter) return false;
-      if (!q) return true;
-      const nameMatch = s.fullName.toLowerCase().includes(q);
-      const phoneMatch = s.phone.toLowerCase().includes(q) || (qDigits.length >= 3 && s.phone.replace(/\D/g, '').includes(qDigits));
-      const emailMatch = (s.email || '').toLowerCase().includes(q);
-      return nameMatch || phoneMatch || emailMatch;
-    });
-  }, [students, studentSearch, studentStatusFilter]);
-
-  const selectedStudent = useMemo(() => {
-    const exact = students.find((s) => s.id === selectedStudentId);
-    if (exact) return exact;
-    return filteredStudents[0] || students[0] || null;
-  }, [students, filteredStudents, selectedStudentId]);
-
-  const studentCounts = useMemo(() => {
-    let active = 0;
-    let suspended = 0;
-    let missingGmail = 0;
-    for (const s of students) {
-      if (s.status === 'active') active += 1;
-      else suspended += 1;
-      if (!s.email) missingGmail += 1;
-    }
-    return { total: students.length, active, suspended, missingGmail };
-  }, [students]);
 
   useEffect(() => {
     if (selectedCourse) {
       setCertDraft(selectedCourse.certificateConfig);
     }
   }, [selectedCourseId]);
-
-  useEffect(() => {
-    setEditStudentEmail(selectedStudent?.email || '');
-  }, [selectedStudent?.id, selectedStudent?.email]);
 
   const handleConnectDrive = async () => {
     setErrorMessage(null);
@@ -503,275 +417,6 @@ export const AdminStudio: React.FC<AdminStudioProps> = ({ user, activeTab, onNav
     } catch (err: any) {
       setErrorMessage(err.message);
     }
-  };
-
-  const getDriveFilesForModules = (moduleIds: string[]): string[] => {
-    const modSet = new Set(moduleIds);
-    const ids: string[] = [];
-    for (const c of courses) {
-      for (const m of c.modules) {
-        if (!modSet.has(m.id)) continue;
-        if (m.driveVideoId) ids.push(m.driveVideoId);
-        if (m.driveMaterialId) ids.push(m.driveMaterialId);
-      }
-    }
-    return Array.from(new Set(ids));
-  };
-
-  const handleCreateStudent = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setErrorMessage(null);
-    const trimmedEmail = stuEmail.trim().toLowerCase();
-    if (!trimmedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
-      setErrorMessage(t.msgGmailRequiredAlert);
-      return;
-    }
-    try {
-      const res = await apiRequest<{
-        student: StudentAccount;
-        generatedPassword: string;
-      }>('/api/admin/students', {
-        method: 'POST',
-        body: JSON.stringify({
-          fullName: stuName,
-          phone: stuPhone,
-          email: trimmedEmail,
-          credentialTier: stuTier,
-        }),
-      });
-      setNewCredentials({
-        fullName: res.student.fullName,
-        phone: res.student.phone,
-        email: res.student.email,
-        generatedPassword: res.generatedPassword,
-      });
-      setStuName('');
-      setStuPhone('');
-      setStuEmail('');
-      setShowRegisterForm(false);
-      await loadAll();
-      setSelectedStudentId(res.student.id);
-    } catch (err: any) {
-      setErrorMessage(err.message);
-    }
-  };
-
-  const runUnlockAndDriveSync = async (
-    student: StudentAccount | undefined,
-    studentId: string,
-    moduleIds: string[],
-    unlock: boolean,
-    fileIds: string[]
-  ) => {
-    await apiRequest('/api/admin/unlocks', {
-      method: 'POST',
-      body: JSON.stringify({ studentId, moduleIds, unlock }),
-    });
-    await loadAll();
-
-    const studentEmail = student?.email?.trim().toLowerCase() || '';
-    if (!studentEmail || fileIds.length === 0) return;
-
-    if (!getDriveAccessToken()) {
-      setStatusMessage(
-        unlock ? t.msgUnlockedConnectDrive(studentEmail) : t.msgLockedDriveReminder(studentEmail)
-      );
-      return;
-    }
-
-    try {
-      const syncRes = unlock
-        ? await grantDriveAccessToUsers(fileIds, [studentEmail])
-        : await revokeDriveAccessFromUsers(fileIds, [studentEmail]);
-
-      const notes: string[] = [];
-      if (unlock && syncRes.granted > 0) {
-        notes.push(t.msgDriveGranted(studentEmail, syncRes.granted));
-      } else if (!unlock && syncRes.revoked > 0) {
-        notes.push(t.msgDriveRevoked(studentEmail, syncRes.revoked));
-      }
-      if (syncRes.skippedExternal.length > 0) {
-        notes.push(t.msgDriveExternalNote(studentEmail, syncRes.skippedExternal.length));
-      }
-      if (syncRes.warnings.length > 0) {
-        notes.push(syncRes.warnings[0]);
-      }
-      if (notes.length > 0) {
-        setStatusMessage(notes.join(' '));
-      }
-    } catch (err: any) {
-      if (err instanceof DriveAuthExpiredError) {
-        setDriveConnected(false);
-        setStatusMessage(
-          unlock ? t.msgUnlockedConnectDrive(studentEmail) : t.msgLockedDriveReminder(studentEmail)
-        );
-      } else {
-        setErrorMessage(err.message);
-      }
-    }
-  };
-
-  const handleToggleModuleUnlock = async (studentId: string, moduleIds: string[], unlock: boolean) => {
-    setErrorMessage(null);
-    const student = students.find((s) => s.id === studentId);
-    const fileIds = getDriveFilesForModules(moduleIds);
-    const studentEmail = student?.email?.trim().toLowerCase() || '';
-
-    if (!unlock && studentEmail && fileIds.length > 0 && getDriveAccessToken()) {
-      setConfirmAction({
-        label: t.confirmLockAndRevokeDrive(student?.fullName || studentEmail, studentEmail, moduleIds.length),
-        onConfirm: async () => {
-          await runUnlockAndDriveSync(student, studentId, moduleIds, false, fileIds);
-        },
-      });
-      return;
-    }
-
-    try {
-      await runUnlockAndDriveSync(student, studentId, moduleIds, unlock, fileIds);
-    } catch (err: any) {
-      setErrorMessage(err.message);
-    }
-  };
-
-  const handleSyncSelectedStudentDrive = async () => {
-    if (!selectedStudent) return;
-    setErrorMessage(null);
-    const studentEmail = selectedStudent.email?.trim().toLowerCase() || '';
-    if (!studentEmail) {
-      setErrorMessage(t.msgGmailRequiredAlert);
-      return;
-    }
-    const unlockedFileIds = getDriveFilesForModules(selectedStudent.unlockedModuleIds);
-    if (unlockedFileIds.length === 0) {
-      setStatusMessage(t.msgNoDriveFilesUnlocked);
-      return;
-    }
-
-    setSyncingDriveAcl(true);
-    try {
-      if (!getDriveAccessToken()) {
-        const { accessToken } = await googleDriveSignIn();
-        await apiRequest('/api/admin/drive-token', {
-          method: 'POST',
-          body: JSON.stringify({ accessToken }),
-        });
-        setDriveConnected(true);
-      }
-      const syncRes = await grantDriveAccessToUsers(unlockedFileIds, [studentEmail]);
-      const notes = [t.msgDriveSyncDone(studentEmail, syncRes.granted)];
-      if (syncRes.skippedExternal.length > 0) {
-        notes.push(t.msgDriveExternalNote(studentEmail, syncRes.skippedExternal.length));
-      }
-      if (syncRes.warnings.length > 0) {
-        notes.push(syncRes.warnings[0]);
-      }
-      setStatusMessage(notes.join(' '));
-    } catch (err: any) {
-      if (err instanceof DriveAuthExpiredError) {
-        setDriveConnected(false);
-      }
-      setErrorMessage(err.message || t.msgDriveFailed);
-    } finally {
-      setSyncingDriveAcl(false);
-    }
-  };
-
-  const handleResetStudentCreds = async (studentId: string) => {
-    setErrorMessage(null);
-    try {
-      const res = await apiRequest(`/api/admin/students/${studentId}/reset-credentials`, { method: 'POST' });
-      setNewCredentials({
-        fullName: res.fullName,
-        phone: res.phone,
-        generatedPassword: res.generatedPassword,
-      });
-      await loadAll();
-      setStatusMessage(t.msgPassRotated(res.fullName));
-    } catch (err: any) {
-      setErrorMessage(err.message);
-    }
-  };
-
-  const handleSaveStudentEmail = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedStudent) return;
-    setErrorMessage(null);
-    const nextEmail = editStudentEmail.trim().toLowerCase();
-    if (!nextEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(nextEmail)) {
-      setErrorMessage(t.msgGmailRequiredAlert);
-      return;
-    }
-    const prevEmail = selectedStudent.email?.trim().toLowerCase() || '';
-    const unlockedFiles = getDriveFilesForModules(selectedStudent.unlockedModuleIds);
-
-    setSavingStudentEmail(true);
-    try {
-      await apiRequest(`/api/admin/students/${selectedStudent.id}/email`, {
-        method: 'PATCH',
-        body: JSON.stringify({ email: nextEmail }),
-      });
-      await loadAll();
-      setStatusMessage(t.msgGmailUpdated);
-
-      if (unlockedFiles.length > 0 && getDriveAccessToken()) {
-        try {
-          const grantRes = await grantDriveAccessToUsers(unlockedFiles, [nextEmail]);
-          if (grantRes.granted > 0) {
-            setStatusMessage(`${t.msgGmailUpdated} ${t.msgDriveGranted(nextEmail, grantRes.granted)}`);
-          }
-          if (prevEmail && prevEmail !== nextEmail) {
-            setConfirmAction({
-              label: t.confirmRevokeOldGmailDrive(prevEmail),
-              onConfirm: async () => {
-                try {
-                  const revRes = await revokeDriveAccessFromUsers(unlockedFiles, [prevEmail]);
-                  if (revRes.revoked > 0) {
-                    setStatusMessage(t.msgDriveRevoked(prevEmail, revRes.revoked));
-                  }
-                } catch (revErr: any) {
-                  if (revErr instanceof DriveAuthExpiredError) {
-                    setDriveConnected(false);
-                  }
-                  setErrorMessage(revErr?.message || t.msgDriveFailed);
-                }
-              },
-            });
-          }
-        } catch (grantErr: any) {
-          if (grantErr instanceof DriveAuthExpiredError) {
-            setDriveConnected(false);
-          }
-          setStatusMessage(t.msgUnlockedConnectDrive(nextEmail));
-        }
-      }
-    } catch (err: any) {
-      setErrorMessage(err.message);
-    } finally {
-      setSavingStudentEmail(false);
-    }
-  };
-
-  const copyCredentials = async () => {
-    if (!newCredentials) return;
-    const lines = [
-      'NuEra Clinical Academy Account',
-      `Name: ${newCredentials.fullName}`,
-      `Username (Phone): ${newCredentials.phone}`,
-    ];
-    if (newCredentials.email) {
-      lines.push(`Linked Gmail: ${newCredentials.email}`);
-    }
-    lines.push(`Password: ${newCredentials.generatedPassword}`);
-    await navigator.clipboard.writeText(lines.join('\n'));
-    setCopiedKey(true);
-    setTimeout(() => setCopiedKey(false), 2500);
-  };
-
-  const copyStudentPassword = async (studentId: string, passwordValue: string) => {
-    await navigator.clipboard.writeText(passwordValue);
-    setCopiedStudentPassId(studentId);
-    setTimeout(() => setCopiedStudentPassId((curr) => (curr === studentId ? null : curr)), 2500);
   };
 
   const cleanAddVideoId = extractDriveFileIdFromInput(modVideoId);
@@ -1990,576 +1635,17 @@ export const AdminStudio: React.FC<AdminStudioProps> = ({ user, activeTab, onNav
       {/* TAB 3: ORGANIZED STUDENTS & SEARCH         */}
       {/* ========================================== */}
       {activeTab === 'students' && (
-        <div className="space-y-6">
-          {/* Students Summary Header + Register New Student Toggle */}
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 flex-1">
-              <div className="rounded-xl border nuera-glass px-3.5 py-2.5">
-                <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">{t.totalRegisteredLabel}</p>
-                <p className="font-mono-num text-lg font-bold text-slate-900 dark:text-white">{studentCounts.total}</p>
-              </div>
-              <div className="rounded-xl border nuera-glass px-3.5 py-2.5">
-                <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">{t.activeStudentsLabel}</p>
-                <p className="font-mono-num text-lg font-bold text-emerald-700 dark:text-emerald-400">
-                  {studentCounts.active}
-                </p>
-              </div>
-              <div className="rounded-xl border nuera-glass px-3.5 py-2.5">
-                <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                  {t.suspendedStudentsLabel}
-                </p>
-                <p className="font-mono-num text-lg font-bold text-rose-700 dark:text-rose-400">
-                  {studentCounts.suspended}
-                </p>
-              </div>
-              <div className="rounded-xl border nuera-glass px-3.5 py-2.5">
-                <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                  {t.missingGmailCountLabel}
-                </p>
-                <p className="font-mono-num text-lg font-bold text-amber-700 dark:text-amber-400">
-                  {studentCounts.missingGmail}
-                </p>
-              </div>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setShowRegisterForm((v) => !v)}
-              className="w-full md:w-auto inline-flex items-center justify-center gap-2 rounded-lg bg-[#081C54] dark:bg-teal-600 px-4 py-2.5 min-h-[44px] text-xs font-semibold text-white hover:opacity-95 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {showRegisterForm ? <X className="w-4 h-4 shrink-0" /> : <UserPlus className="w-4 h-4 shrink-0" />}
-              <span>{showRegisterForm ? t.hideRegisterFormBtn : t.registerStudentToggleBtn}</span>
-            </button>
-          </div>
-
-          {/* Collapsible Register New Student Form */}
-          {(showRegisterForm || students.length === 0) && (
-            <form onSubmit={handleCreateStudent} className="rounded-2xl border nuera-glass p-4 sm:p-6 space-y-4">
-              <div className="flex items-start justify-between gap-3">
-                <div className="flex items-center gap-2.5">
-                  <UserPlus className="w-5 h-5 text-teal-600 shrink-0" />
-                  <div>
-                    <h3 className="text-base font-bold text-slate-900 dark:text-white">{t.registerNewStudent}</h3>
-                    <p className="text-xs text-slate-500 dark:text-slate-400">{t.registerNewStudentDesc}</p>
-                  </div>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    {t.fullNameLabel}
-                  </label>
-                  <input
-                    type="text"
-                    value={stuName}
-                    onChange={(e) => setStuName(e.target.value)}
-                    placeholder={t.fullNamePlaceholder}
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 min-h-[42px] text-base sm:text-sm text-slate-900 dark:text-white"
-                    required
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    {t.phoneUsernameLabel}
-                  </label>
-                  <input
-                    type="tel"
-                    dir="ltr"
-                    value={stuPhone}
-                    onChange={(e) => setStuPhone(e.target.value)}
-                    placeholder={t.phonePlaceholder}
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 min-h-[42px] text-base sm:text-sm font-mono-num text-slate-900 dark:text-white"
-                    required
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    {t.linkedGmailOptLabel}
-                  </label>
-                  <input
-                    type="email"
-                    dir="ltr"
-                    value={stuEmail}
-                    onChange={(e) => setStuEmail(e.target.value)}
-                    placeholder={t.gmailPlaceholder}
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 min-h-[42px] text-base sm:text-sm text-slate-900 dark:text-white"
-                    required
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    {t.credentialTierLabel}
-                  </label>
-                  <select
-                    value={stuTier}
-                    onChange={(e) => setStuTier(e.target.value)}
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 min-h-[42px] text-base sm:text-sm text-slate-900 dark:text-white"
-                  >
-                    {CREDENTIAL_TIERS.map((tier) => (
-                      <option key={tier} value={tier}>
-                        {translateTier(tier)}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              <div className="flex justify-end gap-2">
-                {students.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setShowRegisterForm(false)}
-                    className="px-4 py-2 min-h-[40px] rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold cursor-pointer"
-                  >
-                    {t.cancelBtn}
-                  </button>
-                )}
-                <button
-                  type="submit"
-                  className="rounded-lg bg-[#081C54] dark:bg-teal-600 px-5 py-2 min-h-[40px] text-xs font-semibold text-white hover:opacity-95 cursor-pointer"
-                >
-                  {t.createStudentAccount}
-                </button>
-              </div>
-            </form>
-          )}
-
-          {/* Newly Generated Credentials Callout */}
-          {newCredentials && (
-            <div className="rounded-2xl border border-teal-400/60 dark:border-teal-700/70 nuera-glass p-4 sm:p-5 space-y-3">
-              <div className="flex flex-wrap items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <p className="text-xs font-bold text-teal-800 dark:text-teal-300">{t.studentCredsReady}</p>
-                  <h4 className="text-base font-bold text-slate-900 dark:text-white break-words">
-                    {newCredentials.fullName}
-                  </h4>
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={copyCredentials}
-                    className="inline-flex items-center gap-1.5 rounded-lg nuera-glass-subtle border px-3 py-1.5 min-h-[36px] text-xs font-semibold text-slate-800 dark:text-white cursor-pointer"
-                  >
-                    {copiedKey ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                    <span>{copiedKey ? t.copiedBtn : t.copyBtn}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setNewCredentials(null)}
-                    className="p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
-                    aria-label={t.dismissBtn}
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs text-slate-800 dark:text-slate-200 nuera-glass-subtle rounded-xl p-3.5 border break-all">
-                <p>
-                  <strong>{t.usernamePhoneBold}</strong>{' '}
-                  <code className="font-mono-num" dir="ltr">
-                    {newCredentials.phone}
-                  </code>
-                </p>
-                {newCredentials.email && (
-                  <p>
-                    <strong>{t.linkedGmailBold}</strong>{' '}
-                    <code className="font-mono-num" dir="ltr">
-                      {newCredentials.email}
-                    </code>
-                  </p>
-                )}
-                <p>
-                  <strong>{t.passwordBold}</strong>{' '}
-                  <code className="font-mono-num font-bold text-teal-700 dark:text-teal-300" dir="ltr">
-                    {newCredentials.generatedPassword}
-                  </code>
-                </p>
-              </div>
-
-              <p className="text-xs text-slate-600 dark:text-slate-300">{t.shareCredsHint}</p>
-            </div>
-          )}
-
-          {/* Master-Detail Directory + Permissions Workspace */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            {/* Left: Searchable Registered Students Directory */}
-            <div className="lg:col-span-5 min-w-0 rounded-2xl border nuera-glass overflow-hidden">
-              <div className="p-4 border-b border-slate-200/70 dark:border-slate-800/70 space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <Users className="w-4 h-4 text-teal-600 shrink-0" />
-                    <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white truncate">
-                      {t.studentDirectoryHeading(filteredStudents.length)}
-                    </h3>
-                  </div>
-                </div>
-
-                {/* Live Search Box: Name/Username, Phone, or Gmail */}
-                <div className="relative">
-                  <Search className="w-4 h-4 text-slate-400 absolute start-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    type="text"
-                    value={studentSearch}
-                    onChange={(e) => setStudentSearch(e.target.value)}
-                    placeholder={t.studentSearchPlaceholder}
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white/90 dark:bg-slate-800/90 ps-9 pe-14 py-2 min-h-[42px] text-base sm:text-xs text-slate-900 dark:text-white"
-                  />
-                  {studentSearch && (
-                    <button
-                      type="button"
-                      onClick={() => setStudentSearch('')}
-                      className="absolute end-2 top-1/2 -translate-y-1/2 px-2 py-1 text-[11px] font-semibold text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
-                    >
-                      {t.clearSearchBtn}
-                    </button>
-                  )}
-                </div>
-
-                {/* Status Filter Segmented Bar */}
-                <div className="grid grid-cols-3 gap-1 p-1 rounded-lg border nuera-glass-subtle">
-                  {(
-                    [
-                      { id: 'all', label: `${t.filterAll} (${studentCounts.total})` },
-                      { id: 'active', label: `${t.statusActive} (${studentCounts.active})` },
-                      { id: 'suspended', label: `${t.statusSuspended} (${studentCounts.suspended})` },
-                    ] as const
-                  ).map((tab) => (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => setStudentStatusFilter(tab.id)}
-                      className={`py-1.5 px-2 min-h-[34px] text-[11px] font-semibold rounded-md transition truncate cursor-pointer ${
-                        studentStatusFilter === tab.id
-                          ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
-                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                      }`}
-                    >
-                      {tab.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {students.length === 0 ? (
-                <p className="text-sm text-slate-500 py-10 px-4 text-center">{t.noStudentsYet}</p>
-              ) : filteredStudents.length === 0 ? (
-                <div className="py-10 px-4 text-center space-y-3">
-                  <p className="text-sm text-slate-600 dark:text-slate-300">{t.noMatchingStudents}</p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setStudentSearch('');
-                      setStudentStatusFilter('all');
-                    }}
-                    className="rounded-lg border nuera-glass-subtle px-3 py-1.5 text-xs font-semibold text-teal-700 dark:text-teal-400 cursor-pointer"
-                  >
-                    {t.clearSearchBtn}
-                  </button>
-                </div>
-              ) : (
-                <div className="divide-y divide-slate-200/70 dark:divide-slate-800/70 max-h-[620px] overflow-y-auto">
-                  {filteredStudents.map((s) => {
-                    const isSelected = selectedStudent?.id === s.id;
-                    return (
-                      <button
-                        key={s.id}
-                        type="button"
-                        onClick={() => setSelectedStudentId(s.id)}
-                        className={`w-full text-start px-4 py-3.5 transition flex items-start justify-between gap-3 cursor-pointer ${
-                          isSelected
-                            ? 'bg-teal-500/12 dark:bg-teal-500/18'
-                            : 'hover:bg-white/60 dark:hover:bg-slate-800/50'
-                        }`}
-                      >
-                        <div className="min-w-0 space-y-1">
-                          <div className="flex items-center gap-2 min-w-0">
-                            <p className="text-sm font-bold text-slate-900 dark:text-white truncate">{s.fullName}</p>
-                          </div>
-                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-slate-600 dark:text-slate-400">
-                            <span className="inline-flex items-center gap-1 font-mono-num" dir="ltr">
-                              <Phone className="w-3 h-3 shrink-0" />
-                              {s.phone}
-                            </span>
-                            <span className="inline-flex items-center gap-1 min-w-0 truncate" dir="ltr">
-                              <Mail className="w-3 h-3 shrink-0" />
-                              <span className={s.email ? 'truncate' : 'text-amber-700 dark:text-amber-400'}>
-                                {s.email || t.missingGmailShort}
-                              </span>
-                            </span>
-                          </div>
-                        </div>
-
-                        <div className="text-end shrink-0 space-y-1">
-                          <span
-                            className={`inline-flex items-center gap-1 text-[11px] font-semibold ${
-                              s.status === 'active'
-                                ? 'text-emerald-700 dark:text-emerald-400'
-                                : 'text-rose-700 dark:text-rose-400'
-                            }`}
-                          >
-                            {s.status === 'active' ? (
-                              <UserCheck className="w-3 h-3 shrink-0" />
-                            ) : (
-                              <UserX className="w-3 h-3 shrink-0" />
-                            )}
-                            <span>{translateStatus(s.status)}</span>
-                          </span>
-                          <p className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400">
-                            {t.modulesUnlockedShort(s.unlockedModuleIds.length, totalCurriculumModules)}
-                          </p>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-
-            {/* Right: Selected Student Profile, Credentials & Module Access Matrix */}
-            <div className="lg:col-span-7 min-w-0">
-              {selectedStudent ? (
-                <div className="rounded-2xl border nuera-glass p-4 sm:p-6 space-y-5">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-200/70 dark:border-slate-800/70">
-                    <div className="min-w-0 space-y-1">
-                      <h4 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white break-words">
-                        {selectedStudent.fullName}
-                      </h4>
-                      <p className="text-xs text-slate-500 dark:text-slate-400 break-words">
-                        {t.usernamePrefix} <span className="font-mono-num">{selectedStudent.phone}</span>
-                        {selectedStudent.email ? ` · ${t.gmailPrefix} ${selectedStudent.email}` : ''} ·{' '}
-                        {translateTier(selectedStudent.credentialTier)} · {t.statusPrefix}{' '}
-                        <span
-                          className={
-                            selectedStudent.status === 'active'
-                              ? 'font-semibold text-emerald-700 dark:text-emerald-400'
-                              : 'font-semibold text-rose-700 dark:text-rose-400'
-                          }
-                        >
-                          {translateStatus(selectedStudent.status)}
-                        </span>
-                      </p>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => handleResetStudentCreds(selectedStudent.id)}
-                        className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-2 min-h-[38px] text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-white/80 dark:hover:bg-slate-800/80 cursor-pointer"
-                      >
-                        <KeyRound className="w-3.5 h-3.5 shrink-0" />
-                        <span>{t.rotatePassword}</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setConfirmAction({
-                            label:
-                              selectedStudent.status === 'active'
-                                ? t.confirmSuspendStudent(selectedStudent.fullName)
-                                : t.confirmReactivateStudent(selectedStudent.fullName),
-                            onConfirm: async () => {
-                              await apiRequest(`/api/admin/students/${selectedStudent.id}/status`, {
-                                method: 'PATCH',
-                                body: JSON.stringify({
-                                  status: selectedStudent.status === 'active' ? 'suspended' : 'active',
-                                }),
-                              });
-                              await loadAll();
-                            },
-                          })
-                        }
-                        className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-rose-200 dark:border-rose-900 px-3 py-2 min-h-[38px] text-xs font-semibold text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 cursor-pointer"
-                      >
-                        <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
-                        <span>{selectedStudent.status === 'active' ? t.suspendBtn : t.activateBtn}</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Credentials + Linked Gmail Side-by-Side */}
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    <div className="rounded-xl border border-slate-200/80 dark:border-slate-800/80 bg-white/60 dark:bg-slate-900/50 p-3.5 flex items-center justify-between gap-3">
-                      <div className="min-w-0 space-y-1">
-                        <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
-                          {t.assignedSecurityPass}
-                        </p>
-                        {selectedStudent.assignedPassword ? (
-                          <div className="space-y-0.5">
-                            <p
-                              dir="ltr"
-                              className="font-mono-num text-sm font-bold text-slate-900 dark:text-teal-300 break-all select-all text-start"
-                            >
-                              {selectedStudent.assignedPassword}
-                            </p>
-                            {selectedStudent.passwordUpdatedAt && (
-                              <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                                {t.pwUpdatedAtPrefix}: {formatDate(selectedStudent.passwordUpdatedAt)}
-                              </p>
-                            )}
-                          </div>
-                        ) : (
-                          <p className="text-xs text-slate-500 dark:text-slate-400">{t.legacyPassHint}</p>
-                        )}
-                      </div>
-
-                      {selectedStudent.assignedPassword && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            copyStudentPassword(selectedStudent.id, selectedStudent.assignedPassword!)
-                          }
-                          className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white/80 dark:bg-slate-800/80 px-3 py-2 min-h-[38px] text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-800 shrink-0 cursor-pointer"
-                        >
-                          {copiedStudentPassId === selectedStudent.id ? (
-                            <>
-                              <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                              <span>{t.copiedBtn}</span>
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="w-3.5 h-3.5 shrink-0" />
-                              <span>{t.copyBtn}</span>
-                            </>
-                          )}
-                        </button>
-                      )}
-                    </div>
-
-                    <form
-                      onSubmit={handleSaveStudentEmail}
-                      className="rounded-xl border border-slate-200/80 dark:border-slate-800/80 bg-white/60 dark:bg-slate-900/50 p-3.5 space-y-2"
-                    >
-                      <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
-                        {t.linkedGmailHeader}
-                      </label>
-                      <div className="flex items-center gap-2">
-                        <input
-                          type="email"
-                          dir="ltr"
-                          value={editStudentEmail}
-                          onChange={(e) => setEditStudentEmail(e.target.value)}
-                          placeholder={t.gmailOptPlaceholder}
-                          className="flex-1 min-w-0 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 min-h-[38px] text-base sm:text-xs text-slate-900 dark:text-white"
-                          required
-                        />
-                        <button
-                          type="submit"
-                          disabled={savingStudentEmail}
-                          className="inline-flex items-center justify-center rounded-lg border border-slate-300 dark:border-slate-700 bg-white/80 dark:bg-slate-800/80 px-3 py-2 min-h-[38px] text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-800 disabled:opacity-50 shrink-0 cursor-pointer"
-                        >
-                          {savingStudentEmail ? t.savingBtn : t.saveGmailBtn}
-                        </button>
-                      </div>
-                      {!selectedStudent.email && (
-                        <p className="text-[11px] font-medium text-amber-700 dark:text-amber-300">
-                          {t.missingGmailWarning}
-                        </p>
-                      )}
-                    </form>
-                  </div>
-
-                  {/* Module-by-Module Unlock Matrix */}
-                  <div className="space-y-3.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <p className="text-xs font-bold text-slate-700 dark:text-slate-200">{t.explicitModulePerms}</p>
-                      <button
-                        type="button"
-                        onClick={handleSyncSelectedStudentDrive}
-                        disabled={syncingDriveAcl || !selectedStudent.email}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-teal-300 dark:border-teal-700 bg-teal-50/70 dark:bg-teal-950/40 px-3 py-1.5 min-h-[34px] text-xs font-semibold text-teal-800 dark:text-teal-300 hover:bg-teal-100/80 dark:hover:bg-teal-900/50 disabled:opacity-50 cursor-pointer"
-                      >
-                        <FolderOpen className="w-3.5 h-3.5 shrink-0" />
-                        <span>{syncingDriveAcl ? t.syncingDriveBtn : t.syncDriveSharingBtn}</span>
-                      </button>
-                    </div>
-                    {courses.map((course) => {
-                      const allIds = course.modules.map((m) => m.id);
-                      const unlockedInCourse = allIds.filter((id) =>
-                        selectedStudent.unlockedModuleIds.includes(id)
-                      ).length;
-                      return (
-                        <div
-                          key={course.id}
-                          className="rounded-xl border border-slate-200/80 dark:border-slate-800/80 overflow-hidden"
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-2 bg-white/50 dark:bg-slate-800/50 px-3.5 sm:px-4 py-3">
-                            <div className="flex items-center gap-2 min-w-0">
-                              <BookOpen className="w-4 h-4 text-teal-600 shrink-0" />
-                              <span className="text-xs font-bold text-slate-900 dark:text-white truncate">
-                                {course.title}
-                              </span>
-                              <span className="font-mono-num text-xs text-slate-500 shrink-0">
-                                {t.unlockedCountLabel(unlockedInCourse, allIds.length)}
-                              </span>
-                            </div>
-                            <div className="flex items-center gap-2 shrink-0">
-                              <button
-                                type="button"
-                                onClick={() => handleToggleModuleUnlock(selectedStudent.id, allIds, true)}
-                                className="text-xs font-semibold text-teal-700 dark:text-teal-400 hover:underline cursor-pointer"
-                              >
-                                {t.unlockAll}
-                              </button>
-                              <span className="text-slate-300">|</span>
-                              <button
-                                type="button"
-                                onClick={() => handleToggleModuleUnlock(selectedStudent.id, allIds, false)}
-                                className="text-xs font-semibold text-slate-500 hover:underline cursor-pointer"
-                              >
-                                {t.lockAll}
-                              </button>
-                            </div>
-                          </div>
-
-                          <div className="divide-y divide-slate-200/60 dark:divide-slate-800/70">
-                            {course.modules.map((mod) => {
-                              const isUnlocked = selectedStudent.unlockedModuleIds.includes(mod.id);
-                              return (
-                                <div key={mod.id} className="flex items-center justify-between gap-3 px-3.5 sm:px-4 py-2.5">
-                                  <span className="text-xs text-slate-800 dark:text-slate-200 min-w-0 break-words">
-                                    {mod.orderIndex}. {mod.title}
-                                  </span>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      handleToggleModuleUnlock(selectedStudent.id, [mod.id], !isUnlocked)
-                                    }
-                                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 min-h-[36px] text-xs font-semibold transition shrink-0 cursor-pointer ${
-                                      isUnlocked
-                                        ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
-                                        : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border border-slate-200 dark:border-slate-700'
-                                    }`}
-                                  >
-                                    {isUnlocked ? (
-                                      <>
-                                        <Unlock className="w-3.5 h-3.5 shrink-0" />
-                                        <span>{t.unlockedBtn}</span>
-                                      </>
-                                    ) : (
-                                      <>
-                                        <Lock className="w-3.5 h-3.5 shrink-0" />
-                                        <span>{t.lockedBtn}</span>
-                                      </>
-                                    )}
-                                  </button>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              ) : (
-                <div className="rounded-2xl border nuera-glass p-10 text-center text-sm text-slate-500">
-                  {t.noStudentsYet}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
+        <AdminUsersPanel
+          user={user}
+          courses={courses}
+          onStatus={setStatusMessage}
+          onError={setErrorMessage}
+          onConfirm={(label, onConfirm) => setConfirmAction({ label, onConfirm })}
+          onDriveConnectedChange={setDriveConnected}
+          onOverviewRefresh={() => {
+            void loadAll();
+          }}
+        />
       )}
 
       {activeTab === 'forum' && <CommunityForum user={user} />}

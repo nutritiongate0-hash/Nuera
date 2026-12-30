@@ -28,6 +28,7 @@ export default defineConfig(() => {
           'nuera-mark.png',
           'nuera-mark-light.png',
           'og-image.png',
+          'sw-push.js',
         ],
         manifest: {
           id: '/',
@@ -63,6 +64,7 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          importScripts: ['/sw-push.js'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           navigateFallbackDenylist: [/^\/api\//],

@@ -1,11 +1,24 @@
 export type UserRole = 'admin' | 'student';
 
+export type StudentPageKey = 'courses' | 'certifications' | 'forum' | 'profile';
+
+export interface AdminPermissions {
+  manageCourses: boolean;
+  manageStudents: boolean;
+  manageAnnouncements: boolean;
+  manageForum: boolean;
+  viewChat: boolean;
+}
+
 export interface AuthUser {
   id: string;
   role: UserRole;
   fullName: string;
   username: string; // email for Admin, phone number for Student
   credentialTier: string;
+  isOwner?: boolean;
+  permissions?: AdminPermissions;
+  lockedPages?: StudentPageKey[];
 }
 
 export interface CertificateConfig {
@@ -87,6 +100,7 @@ export interface StudentAccount {
   status: 'active' | 'suspended';
   createdAt: string;
   unlockedModuleIds: string[];
+  lockedPages?: StudentPageKey[];
 }
 
 export interface StudentProfileData {
@@ -160,4 +174,49 @@ export interface DriveFileItem {
   mimeType: string;
   size?: string;
   modifiedTime?: string;
+}
+
+export interface ManagedAdminAccount {
+  id: string;
+  fullName: string;
+  username: string;
+  email: string;
+  credentialTier: string;
+  status: 'active' | 'suspended';
+  isOwner: boolean;
+  permissions: AdminPermissions;
+  createdAt: string;
+}
+
+export interface AppNotification {
+  id: string;
+  type: 'course' | 'module_unlock' | 'offer' | 'announcement' | 'chat' | 'achievement' | 'system';
+  title: string;
+  body: string;
+  linkTab: string | null;
+  read: boolean;
+  createdAt: string;
+}
+
+export interface ChatThread {
+  id: string;
+  studentId: string;
+  studentName: string;
+  studentPhone: string;
+  studentTier: string;
+  lastMessage: string;
+  lastSenderRole: UserRole;
+  lastMessageAt: string;
+  unreadForAdmin: number;
+  unreadForStudent: number;
+}
+
+export interface ChatMessage {
+  id: string;
+  threadId: string;
+  senderId: string;
+  senderRole: UserRole;
+  senderName: string;
+  body: string;
+  createdAt: string;
 }

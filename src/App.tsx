@@ -3,6 +3,7 @@ import {
   Award,
   BookOpen,
   LayoutDashboard,
+  Lock,
   LogOut,
   MessageSquare,
   Moon,
@@ -14,13 +15,15 @@ import { AuthPortal } from './components/AuthPortal';
 import { AdminStudio } from './components/AdminStudio';
 import { IdentityBackdrop } from './components/IdentityBackdrop';
 import { LanguageToggle } from './components/LanguageToggle';
+import { NotificationsBell } from './components/NotificationsBell';
 import { NuEraLogo } from './components/NuEraLogo';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { StudentDashboard } from './components/StudentDashboard';
+import { SupportChatBubble } from './components/SupportChatBubble';
 import { apiRequest, setAuthToken } from './lib/api';
 import { disconnectGoogleDrive, initDriveAuth } from './lib/driveAuth';
 import { useLanguage } from './lib/i18n';
-import type { AuthUser } from './types';
+import type { AuthUser, StudentPageKey } from './types';
 
 export default function App() {
   const [user, setUser] = useState<AuthUser | null>(null);
@@ -28,7 +31,13 @@ export default function App() {
   const [darkMode, setDarkMode] = useState(false);
   const [adminTab, setAdminTab] = useState<'overview' | 'courses' | 'students' | 'forum'>('overview');
   const [studentTab, setStudentTab] = useState<'courses' | 'certifications' | 'forum' | 'profile'>('courses');
+  const [chatOpen, setChatOpen] = useState(false);
+  const [lockedPages, setLockedPages] = useState<StudentPageKey[]>([]);
   const { t } = useLanguage();
+
+  useEffect(() => {
+    setLockedPages(user?.role === 'student' ? user.lockedPages || [] : []);
+  }, [user?.id, user?.role, user?.lockedPages]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -133,20 +142,24 @@ export default function App() {
                   {item.label}
                 </button>
               ))
-            : studentNav.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setStudentTab(item.id)}
-                  className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition cursor-pointer ${
-                    studentTab === item.id
-                      ? 'border-teal-600 text-slate-900 dark:text-white font-semibold'
-                      : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                  }`}
-                >
-                  {item.label}
-                </button>
-              ))}
+            : studentNav.map((item) => {
+                const isLocked = lockedPages.includes(item.id);
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setStudentTab(item.id)}
+                    className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition cursor-pointer inline-flex items-center gap-1 ${
+                      studentTab === item.id
+                        ? 'border-teal-600 text-slate-900 dark:text-white font-semibold'
+                        : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    } ${isLocked ? 'opacity-65' : ''}`}
+                  >
+                    <span>{item.label}</span>
+                    {isLocked && <Lock className="w-3 h-3 text-rose-500 shrink-0" />}
+                  </button>
+                );
+              })}
         </nav>
 
         {/* Primary Action / Account Controls */}
@@ -159,6 +172,21 @@ export default function App() {
               {user.username}
             </p>
           </div>
+          <NotificationsBell
+            user={user}
+            onNavigateTab={(tab) => {
+              if (user.role === 'admin') {
+                if (tab === 'overview' || tab === 'courses' || tab === 'students' || tab === 'forum') {
+                  setAdminTab(tab);
+                }
+              } else {
+                if (tab === 'courses' || tab === 'certifications' || tab === 'forum' || tab === 'profile') {
+                  setStudentTab(tab);
+                }
+              }
+            }}
+            onOpenChat={() => setChatOpen(true)}
+          />
           <PWAInstallButton />
           <LanguageToggle />
           <button
@@ -189,7 +217,10 @@ export default function App() {
           <StudentDashboard
             user={user}
             activeTab={studentTab}
+            lockedPages={lockedPages}
+            onLockedPagesChange={setLockedPages}
             onOpenCertifications={() => setStudentTab('certifications')}
+            onOpenChat={() => setChatOpen(true)}
             onSessionExpired={handleSessionExpired}
           />
         )}
@@ -219,22 +250,29 @@ export default function App() {
             : studentNav.map((item) => {
                 const Icon = item.icon;
                 const active = studentTab === item.id;
+                const isLocked = lockedPages.includes(item.id);
                 return (
                   <button
                     key={item.id}
                     type="button"
                     onClick={() => setStudentTab(item.id)}
-                    className={`flex flex-col items-center justify-center min-h-[44px] px-1 text-[11px] font-medium ${
+                    className={`relative flex flex-col items-center justify-center min-h-[44px] px-1 text-[11px] font-medium ${
                       active ? 'text-teal-700 dark:text-teal-400 font-bold' : 'text-slate-600 dark:text-slate-400'
-                    }`}
+                    } ${isLocked ? 'opacity-65' : ''}`}
                   >
                     <Icon className="w-5 h-5" />
+                    {isLocked && (
+                      <Lock className="w-3 h-3 text-rose-500 absolute top-1.5 end-4" />
+                    )}
                     <span className="mt-1 truncate max-w-full">{item.label}</span>
                   </button>
                 );
               })}
         </div>
       </nav>
+
+      {/* Global Bottom-Right Floating 3D Support Chat Bubble */}
+      <SupportChatBubble user={user} externalOpen={chatOpen} onOpenChange={setChatOpen} />
 
       <OfflineIndicator />
     </div>

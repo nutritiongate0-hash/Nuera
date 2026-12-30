@@ -13,8 +13,20 @@ import {
   getCredentialVaultKey,
   isFirestoreCredentialError,
   isFirestorePermissionError,
+  type AdminPermissions,
   type CertificateConfig,
 } from './db.ts';
+import {
+  createNotificationForUsers,
+  getAllActiveAdminIds,
+  getAllActiveStudentIds,
+  getVapidKeys,
+  hashSubscriptionEndpoint,
+  mergeOwnerPermissions,
+  sanitizeAdminPermissions,
+  sanitizeLockedPages,
+  type StudentPageKey,
+} from './engagement.ts';
 import { seedInitialCurriculum } from './seed.ts';
 import {
   decryptCredential,
@@ -79,6 +91,9 @@ interface SessionContext {
   fullName: string;
   username: string;
   credentialTier: string;
+  isOwner?: boolean;
+  permissions?: AdminPermissions;
+  lockedPages?: StudentPageKey[];
 }
 
 interface AuthenticatedRequest extends Request {
@@ -224,17 +239,43 @@ async function loadSession(rawToken: string): Promise<SessionContext | null> {
   }
 
   if (sess.role === 'admin') {
-    const adminSnap = await firestore.collection(COLLECTIONS.adminAuth).doc('admin_1').get();
-    const admin = adminSnap.exists
-      ? (adminSnap.data() as { fullName?: string; email?: string })
-      : undefined;
+    if (sess.userId === 'admin_1') {
+      const adminSnap = await firestore.collection(COLLECTIONS.adminAuth).doc('admin_1').get();
+      const admin = adminSnap.exists
+        ? (adminSnap.data() as { fullName?: string; email?: string })
+        : undefined;
+      return {
+        tokenHash: tHash,
+        userId: 'admin_1',
+        role: 'admin',
+        fullName: admin?.fullName || 'Platform Administrator',
+        username: admin?.email || sess.email || ACADEMY_OWNER_EMAIL,
+        credentialTier: 'Owner Administrator',
+        isOwner: true,
+        permissions: mergeOwnerPermissions(),
+      };
+    }
+
+    const delegatedSnap = await firestore.collection(COLLECTIONS.admins).doc(sess.userId).get();
+    if (!delegatedSnap.exists) return null;
+    const delegated = delegatedSnap.data() as {
+      fullName: string;
+      email: string;
+      credentialTier?: string;
+      status: string;
+      permissions?: AdminPermissions;
+    };
+    if (delegated.status !== 'active') return null;
+
     return {
       tokenHash: tHash,
-      userId: sess.userId,
+      userId: delegatedSnap.id,
       role: 'admin',
-      fullName: admin?.fullName || 'Platform Administrator',
-      username: admin?.email || sess.email || ACADEMY_OWNER_EMAIL,
-      credentialTier: 'Academy Director & Admin',
+      fullName: delegated.fullName,
+      username: delegated.email,
+      credentialTier: delegated.credentialTier || 'Delegated Administrator',
+      isOwner: false,
+      permissions: sanitizeAdminPermissions(delegated.permissions),
     };
   }
 
@@ -245,6 +286,7 @@ async function loadSession(rawToken: string): Promise<SessionContext | null> {
     phone: string;
     credentialTier: string;
     status: string;
+    lockedPages?: unknown;
   };
   if (student.status !== 'active') return null;
 
@@ -255,6 +297,7 @@ async function loadSession(rawToken: string): Promise<SessionContext | null> {
     fullName: student.fullName,
     username: student.phone,
     credentialTier: student.credentialTier,
+    lockedPages: sanitizeLockedPages(student.lockedPages),
   };
 }
 
@@ -288,6 +331,11 @@ function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunctio
     .catch(next);
 }
 
+function isOwnerContext(ctx?: SessionContext): boolean {
+  if (!ctx || ctx.role !== 'admin') return false;
+  return Boolean(ctx.isOwner) || ctx.userId === 'admin_1' || ctx.username.trim().toLowerCase() === ACADEMY_OWNER_EMAIL;
+}
+
 function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction) {
   requireAuth(req, res, () => {
     if (req.sessionCtx?.role !== 'admin') {
@@ -296,6 +344,30 @@ function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFuncti
     }
     next();
   });
+}
+
+function requireOwnerAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  requireAdmin(req, res, () => {
+    if (!isOwnerContext(req.sessionCtx)) {
+      res.status(403).json({
+        error: `Only the main owner administrator (${ACADEMY_OWNER_EMAIL}) can manage administrator accounts.`,
+      });
+      return;
+    }
+    next();
+  });
+}
+
+function requirePermission(permission: keyof AdminPermissions) {
+  return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    requireAdmin(req, res, () => {
+      if (isOwnerContext(req.sessionCtx) || req.sessionCtx?.permissions?.[permission]) {
+        next();
+        return;
+      }
+      res.status(403).json({ error: 'Your administrator account does not have permission for this action.' });
+    });
+  };
 }
 
 async function deleteCollectionMatches(collectionName: string, field: string, value: string): Promise<void> {
@@ -489,6 +561,51 @@ app.post(
       }
 
       if (!authenticated) {
+        // Also check delegated administrator accounts created by the owner admin
+        const delegatedByEmail = normalizedInput.includes('@')
+          ? await firestore.collection(COLLECTIONS.admins).where('email', '==', normalizedInput).limit(1).get()
+          : await firestore.collection(COLLECTIONS.admins).where('username', '==', normalizedInput).limit(1).get();
+        const delDoc = delegatedByEmail.docs[0];
+        if (delDoc) {
+          const del = delDoc.data() as {
+            fullName: string;
+            email: string;
+            credentialTier?: string;
+            passwordHash: string;
+            status: string;
+            permissions?: AdminPermissions;
+          };
+          if (del.status === 'active' && typeof del.passwordHash === 'string' && verifyPassword(password, del.passwordHash)) {
+            const { rawToken, tokenHash } = generateSessionToken();
+            const now = Date.now();
+            await firestore.collection(COLLECTIONS.sessions).doc(tokenHash).set({
+              userId: delDoc.id,
+              role: 'admin',
+              email: del.email,
+              expiresAt: now + ttlMs,
+              createdAt: now,
+            });
+            if (persistent) {
+              setSessionCookie(req, res, rawToken, ttlMs);
+            } else {
+              clearSessionCookie(req, res);
+            }
+            res.json({
+              token: rawToken,
+              user: {
+                id: delDoc.id,
+                role: 'admin',
+                fullName: del.fullName,
+                username: del.email,
+                credentialTier: del.credentialTier || 'Delegated Administrator',
+                isOwner: false,
+                permissions: sanitizeAdminPermissions(del.permissions),
+              },
+            });
+            return;
+          }
+        }
+
         res.status(401).json({
           error: !adminRow
             ? 'No custom Admin password is saved in Firestore yet. Click "Sign in with Google (Gmail)" below or enter your configured ADMIN_PASSCODE secret, then set your Admin password in Overview.'
@@ -521,7 +638,9 @@ app.post(
           role: 'admin',
           fullName: resolvedName,
           username: resolvedEmail,
-          credentialTier: 'Academy Director & Admin',
+          credentialTier: 'Owner Administrator',
+          isOwner: true,
+          permissions: mergeOwnerPermissions(),
         },
       });
       return;
@@ -549,6 +668,7 @@ app.post(
           credentialTier: string;
           passwordHash: string;
           status: string;
+          lockedPages?: unknown;
         })
       : undefined;
 
@@ -579,6 +699,7 @@ app.post(
         fullName: student.fullName,
         username: student.phone,
         credentialTier: student.credentialTier,
+        lockedPages: sanitizeLockedPages(student.lockedPages),
       },
     });
   })
@@ -646,19 +767,68 @@ app.post(
           role: 'admin',
           fullName: resolvedName,
           username: googleEmail,
-          credentialTier: 'Academy Director & Admin',
+          credentialTier: 'Owner Administrator',
+          isOwner: true,
+          permissions: mergeOwnerPermissions(),
         },
       });
     };
 
     if (role === 'admin') {
-      if (!isAuthorizedAdmin) {
-        res.status(401).json({
-          error: `The Google account (${googleEmail}) is not authorized as an Academy Administrator.`,
-        });
+      if (isAuthorizedAdmin) {
+        await signInAsAdmin();
         return;
       }
-      await signInAsAdmin();
+
+      // Check delegated admins by verified Gmail address
+      const delSnap = await firestore
+        .collection(COLLECTIONS.admins)
+        .where('email', '==', googleEmail)
+        .limit(1)
+        .get();
+      const delDoc = delSnap.docs[0];
+      if (delDoc) {
+        const del = delDoc.data() as {
+          fullName: string;
+          email: string;
+          credentialTier?: string;
+          status: string;
+          permissions?: AdminPermissions;
+        };
+        if (del.status === 'active') {
+          const { rawToken, tokenHash } = generateSessionToken();
+          const now = Date.now();
+          await firestore.collection(COLLECTIONS.sessions).doc(tokenHash).set({
+            userId: delDoc.id,
+            role: 'admin',
+            email: del.email,
+            expiresAt: now + ttlMs,
+            createdAt: now,
+          });
+          if (persistent) {
+            setSessionCookie(req, res, rawToken, ttlMs);
+          } else {
+            clearSessionCookie(req, res);
+          }
+          res.json({
+            token: rawToken,
+            user: {
+              id: delDoc.id,
+              role: 'admin',
+              fullName: del.fullName,
+              username: del.email,
+              credentialTier: del.credentialTier || 'Delegated Administrator',
+              isOwner: false,
+              permissions: sanitizeAdminPermissions(del.permissions),
+            },
+          });
+          return;
+        }
+      }
+
+      res.status(401).json({
+        error: `The Google account (${googleEmail}) is not authorized as an Academy Administrator.`,
+      });
       return;
     }
 
@@ -717,6 +887,7 @@ app.post(
         fullName: student.fullName,
         username: student.phone,
         credentialTier: student.credentialTier,
+        lockedPages: sanitizeLockedPages((student as { lockedPages?: unknown }).lockedPages),
       },
     });
   })
@@ -732,6 +903,9 @@ app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) 
       fullName: ctx.fullName,
       username: ctx.username,
       credentialTier: ctx.credentialTier,
+      ...(ctx.role === 'admin'
+        ? { isOwner: isOwnerContext(ctx), permissions: ctx.permissions || mergeOwnerPermissions() }
+        : { lockedPages: ctx.lockedPages || [] }),
     },
   });
 });
@@ -902,7 +1076,7 @@ app.get(
 
 app.post(
   '/api/admin/students',
-  requireAdmin,
+  requirePermission('manageStudents'),
   asyncHandler(async (req, res) => {
     const { fullName, phone, email, credentialTier, initialModuleIds } = req.body ?? {};
     if (
@@ -1011,7 +1185,7 @@ app.post(
 
 app.patch(
   '/api/admin/students/:studentId/email',
-  requireAdmin,
+  requirePermission('manageStudents'),
   asyncHandler(async (req, res) => {
     const { studentId } = req.params;
     const { email } = req.body ?? {};
@@ -1045,7 +1219,7 @@ app.patch(
 
 app.post(
   '/api/admin/students/:studentId/reset-credentials',
-  requireAdmin,
+  requirePermission('manageStudents'),
   asyncHandler(async (req, res) => {
     const { studentId } = req.params;
     const studentRef = firestore.collection(COLLECTIONS.students).doc(studentId);
@@ -1077,7 +1251,7 @@ app.post(
 
 app.patch(
   '/api/admin/students/:studentId/status',
-  requireAdmin,
+  requirePermission('manageStudents'),
   asyncHandler(async (req, res) => {
     const { studentId } = req.params;
     const { status } = req.body ?? {};
@@ -1101,7 +1275,7 @@ app.patch(
 
 app.post(
   '/api/admin/unlocks',
-  requireAdmin,
+  requirePermission('manageStudents'),
   asyncHandler(async (req, res) => {
     const { studentId, moduleIds, unlock } = req.body ?? {};
     if (typeof studentId !== 'string' || !Array.isArray(moduleIds) || typeof unlock !== 'boolean') {
@@ -1117,15 +1291,18 @@ app.post(
 
     const nowIso = new Date().toISOString();
     const batch = firestore.batch();
+    const unlockedModuleTitles: string[] = [];
     if (unlock) {
       for (const modId of moduleIds) {
         if (typeof modId === 'string') {
           const modSnap = await firestore.collection(COLLECTIONS.modules).doc(modId).get();
           if (modSnap.exists) {
+            const modTitle = String((modSnap.data() as { title?: string }).title || 'Lesson');
+            unlockedModuleTitles.push(modTitle);
             batch.set(firestore.collection(COLLECTIONS.studentModuleUnlocks).doc(`${studentId}_${modId}`), {
               studentId,
               moduleId: modId,
-              unlockedBy: 'admin_1',
+              unlockedBy: req.sessionCtx?.userId || 'admin_1',
               unlockedAt: nowIso,
             });
           }
@@ -1144,6 +1321,23 @@ app.post(
       { merge: true }
     );
     await batch.commit();
+
+    if (unlock && unlockedModuleTitles.length > 0) {
+      void createNotificationForUsers({
+        recipientIds: [studentId],
+        type: 'module_unlock',
+        title:
+          unlockedModuleTitles.length === 1
+            ? 'New Module Unlocked'
+            : `${unlockedModuleTitles.length} Modules Unlocked`,
+        body:
+          unlockedModuleTitles.length === 1
+            ? `You now have access to "${unlockedModuleTitles[0]}". Start learning now!`
+            : `Your administrator unlocked ${unlockedModuleTitles.length} new modules for your account.`,
+        linkTab: 'courses',
+        createdBy: req.sessionCtx?.userId || 'admin_1',
+      }).catch(() => {});
+    }
 
     const updatedSnap = await firestore
       .collection(COLLECTIONS.studentModuleUnlocks)
@@ -1228,7 +1422,7 @@ app.get(
 
 app.post(
   '/api/admin/courses',
-  requireAdmin,
+  requirePermission('manageCourses'),
   asyncHandler(async (req, res) => {
     const { title, track, description, ceCredits, coverImage, certificateConfig } = req.body ?? {};
     if (
@@ -1280,13 +1474,26 @@ app.post(
     });
 
     await bumpCurriculumVersion().catch(() => {});
+    // Broadcast new course notification + push to all active students
+    void getAllActiveStudentIds()
+      .then((studentIds) =>
+        createNotificationForUsers({
+          recipientIds: studentIds,
+          type: 'course',
+          title: 'New Course Published',
+          body: `"${title.trim()}" is now available in the NuEra catalog.`,
+          linkTab: 'courses',
+          createdBy: req.sessionCtx?.userId || 'admin_1',
+        })
+      )
+      .catch(() => {});
     res.status(201).json({ id });
   })
 );
 
 app.put(
   '/api/admin/courses/:courseId',
-  requireAdmin,
+  requirePermission('manageCourses'),
   asyncHandler(async (req, res) => {
     const { courseId } = req.params;
     const courseRef = firestore.collection(COLLECTIONS.courses).doc(courseId);
@@ -1333,7 +1540,7 @@ app.put(
 
 app.post(
   '/api/admin/courses/:courseId/modules',
-  requireAdmin,
+  requirePermission('manageCourses'),
   asyncHandler(async (req, res) => {
     const { courseId } = req.params;
     const courseSnap = await firestore.collection(COLLECTIONS.courses).doc(courseId).get();
@@ -1392,7 +1599,7 @@ app.post(
 
 app.put(
   '/api/admin/modules/:moduleId',
-  requireAdmin,
+  requirePermission('manageCourses'),
   asyncHandler(async (req, res) => {
     const { moduleId } = req.params;
     const modRef = firestore.collection(COLLECTIONS.modules).doc(moduleId);
@@ -1450,7 +1657,7 @@ app.put(
 
 app.delete(
   '/api/admin/modules/:moduleId',
-  requireAdmin,
+  requirePermission('manageCourses'),
   asyncHandler(async (req, res) => {
     const { moduleId } = req.params;
     await firestore.collection(COLLECTIONS.modules).doc(moduleId).delete();
@@ -1465,7 +1672,7 @@ app.delete(
 
 app.post(
   '/api/admin/quizzes',
-  requireAdmin,
+  requirePermission('manageCourses'),
   asyncHandler(async (req, res) => {
     const { courseId, moduleId, isFinalExam, title, passingScore, questions } = req.body ?? {};
     if (typeof courseId !== 'string' || typeof title !== 'string' || !Array.isArray(questions) || questions.length === 0) {
@@ -1498,7 +1705,7 @@ app.post(
 
 app.delete(
   '/api/admin/quizzes/:quizId',
-  requireAdmin,
+  requirePermission('manageCourses'),
   asyncHandler(async (req, res) => {
     const { quizId } = req.params;
     await firestore.collection(COLLECTIONS.quizzes).doc(quizId).delete();
@@ -1584,7 +1791,7 @@ app.get(
     if (ctx.role === 'admin') {
       const metaSnap = await metaRef.get();
       const curriculumVersion = Number(metaSnap.exists ? metaSnap.data()?.curriculumVersion : 0) || 0;
-      res.json({ unlockVersion: 0, curriculumVersion, status: 'active' });
+      res.json({ unlockVersion: 0, curriculumVersion, status: 'active', lockedPages: [] });
       return;
     }
 
@@ -1596,14 +1803,19 @@ app.get(
       res.status(401).json({ error: 'Student account is unavailable.' });
       return;
     }
-    const studentData = studentSnap.data() as { status?: string; unlockVersion?: number };
+    const studentData = studentSnap.data() as { status?: string; unlockVersion?: number; lockedPages?: unknown };
     if (studentData.status !== 'active') {
       res.status(401).json({ error: 'This student account is currently suspended.' });
       return;
     }
     const unlockVersion = Number(studentData.unlockVersion) || 0;
     const curriculumVersion = Number(metaSnap.exists ? metaSnap.data()?.curriculumVersion : 0) || 0;
-    res.json({ unlockVersion, curriculumVersion, status: studentData.status });
+    res.json({
+      unlockVersion,
+      curriculumVersion,
+      status: studentData.status,
+      lockedPages: sanitizeLockedPages(studentData.lockedPages),
+    });
   })
 );
 
@@ -1624,6 +1836,7 @@ app.get(
     ]);
     const curriculumVersion = Number(metaSnap.exists ? metaSnap.data()?.curriculumVersion : 0) || 0;
     let unlockVersion = 0;
+    let studentLockedPages: StudentPageKey[] = [];
 
     const courses = coursesSnap.docs
       .map<Record<string, any> & { id: string }>((d) => ({ ...(d.data() as Record<string, any>), id: d.id }))
@@ -1651,7 +1864,11 @@ app.get(
         firestore.collection(COLLECTIONS.certificates).where('studentId', '==', ctx.userId).get(),
       ]);
 
-      unlockVersion = Number(studentSnap.exists ? studentSnap.data()?.unlockVersion : 0) || 0;
+      const stData = studentSnap.exists
+        ? (studentSnap.data() as { unlockVersion?: number; lockedPages?: unknown })
+        : undefined;
+      unlockVersion = Number(stData?.unlockVersion) || 0;
+      studentLockedPages = sanitizeLockedPages(stData?.lockedPages);
       for (const u of unlocksSnap.docs) unlockSet.add((u.data() as { moduleId: string }).moduleId);
       for (const c of completionsSnap.docs) completedSet.add((c.data() as { moduleId: string }).moduleId);
       attempts = attemptsSnap.docs
@@ -1770,6 +1987,7 @@ app.get(
 
     res.json({
       syncVersions: { unlockVersion, curriculumVersion },
+      lockedPages: studentLockedPages,
       courses: hydratedCourses,
       certificates: certificates.map((cert) => {
         const course = courseById.get(cert.courseId);
@@ -2100,6 +2318,24 @@ app.post(
             issuedAt: nowIso,
           });
           issuedCertificate = { id: certId, verificationCode: code, score, issuedAt: nowIso };
+          void createNotificationForUsers({
+            recipientIds: [ctx.userId],
+            type: 'achievement',
+            title: 'Certificate Earned!',
+            body: `Congratulations! Your board certificate (${code}) is ready to view and download.`,
+            linkTab: 'certifications',
+          }).catch(() => {});
+          void getAllActiveAdminIds()
+            .then((adminIds) =>
+              createNotificationForUsers({
+                recipientIds: adminIds,
+                type: 'achievement',
+                title: 'New Certificate Issued',
+                body: `${ctx.fullName} passed the final exam (${score}%) and earned ${code}.`,
+                linkTab: 'overview',
+              })
+            )
+            .catch(() => {});
         } else {
           const existingCert = existingCertSnap.docs[0];
           const certData = existingCert.data() as { verificationCode: string; score: number; issuedAt: string };
@@ -2212,10 +2448,14 @@ app.get(
         return;
       }
       const studentData = studentSnap.exists
-        ? (studentSnap.data() as { email?: string; status?: string })
+        ? (studentSnap.data() as { email?: string; status?: string; lockedPages?: unknown })
         : undefined;
       if (!studentData || studentData.status !== 'active') {
         res.status(401).json({ error: 'Student account is unavailable.' });
+        return;
+      }
+      if (sanitizeLockedPages(studentData.lockedPages).includes('courses')) {
+        res.status(403).json({ error: 'The Courses page is currently locked for your account.' });
         return;
       }
       const linkedEmail = typeof studentData.email === 'string' ? studentData.email.trim().toLowerCase() : '';
@@ -2291,7 +2531,11 @@ app.get(
 app.get(
   '/api/forum/posts',
   requireAuth,
-  asyncHandler(async (_req, res) => {
+  asyncHandler(async (req, res) => {
+    if (req.sessionCtx?.role === 'student' && req.sessionCtx.lockedPages?.includes('forum')) {
+      res.status(403).json({ error: 'The Peer Forum page is currently locked for your account.' });
+      return;
+    }
     const [postsSnap, repliesSnap] = await Promise.all([
       firestore.collection(COLLECTIONS.forumPosts).orderBy('createdAt', 'desc').limit(60).get(),
       firestore.collection(COLLECTIONS.forumReplies).orderBy('createdAt', 'asc').limit(300).get(),
@@ -2347,6 +2591,10 @@ app.post(
   requireAuth,
   asyncHandler(async (req, res) => {
     const ctx = req.sessionCtx!;
+    if (ctx.role === 'student' && ctx.lockedPages?.includes('forum')) {
+      res.status(403).json({ error: 'The Peer Forum page is currently locked for your account.' });
+      return;
+    }
     const { category, title, body, isPinned } = req.body ?? {};
     if (typeof title !== 'string' || typeof body !== 'string' || title.trim().length < 4 || body.trim().length < 8) {
       res.status(400).json({ error: 'Post title and detailed clinical question or insight are required.' });
@@ -2380,6 +2628,10 @@ app.post(
   requireAuth,
   asyncHandler(async (req, res) => {
     const ctx = req.sessionCtx!;
+    if (ctx.role === 'student' && ctx.lockedPages?.includes('forum')) {
+      res.status(403).json({ error: 'The Peer Forum page is currently locked for your account.' });
+      return;
+    }
     const { postId } = req.params;
     const { body } = req.body ?? {};
     if (typeof body !== 'string' || body.trim().length < 2) {
@@ -2421,13 +2673,812 @@ app.delete(
       return;
     }
     const post = postSnap.data() as { authorId: string };
-    if (ctx.role !== 'admin' && post.authorId !== ctx.userId) {
+    const canModerate =
+      isOwnerContext(ctx) || (ctx.role === 'admin' && Boolean(ctx.permissions?.manageForum));
+    if (!canModerate && post.authorId !== ctx.userId) {
       res.status(403).json({ error: 'You may only delete your own forum posts.' });
       return;
     }
     await postRef.delete();
     await deleteCollectionMatches(COLLECTIONS.forumReplies, 'postId', postId);
     res.json({ ok: true });
+  })
+);
+
+// ==========================================
+// OWNER-ONLY: ADMIN ACCOUNTS & RBAC
+// ==========================================
+
+app.post(
+  '/api/admin/admins',
+  requireOwnerAdmin,
+  asyncHandler(async (req, res) => {
+    const { fullName, email, username, password, credentialTier, permissions } = req.body ?? {};
+    const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    const normalizedUsername =
+      typeof username === 'string' && username.trim().length >= 3
+        ? username.trim().toLowerCase()
+        : normalizedEmail;
+
+    if (
+      typeof fullName !== 'string' ||
+      fullName.trim().length < 2 ||
+      fullName.trim().length > 100 ||
+      !normalizedEmail ||
+      !isValidEmail(normalizedEmail) ||
+      typeof password !== 'string' ||
+      password.length < 8 ||
+      password.length > 128
+    ) {
+      res.status(400).json({
+        error: 'Provide a valid full name, email address, and password (minimum 8 characters).',
+      });
+      return;
+    }
+
+    if (normalizedEmail === ACADEMY_OWNER_EMAIL) {
+      res.status(409).json({ error: 'That email belongs to the main owner administrator.' });
+      return;
+    }
+
+    const existingEmail = await firestore
+      .collection(COLLECTIONS.admins)
+      .where('email', '==', normalizedEmail)
+      .limit(1)
+      .get();
+    if (!existingEmail.empty) {
+      res.status(409).json({ error: 'An administrator account with this email already exists.' });
+      return;
+    }
+
+    const id = `adm_${crypto.randomUUID().slice(0, 10)}`;
+    const nowIso = new Date().toISOString();
+    const safePermissions = sanitizeAdminPermissions(permissions);
+    const tier =
+      typeof credentialTier === 'string' && credentialTier.trim().length > 0
+        ? credentialTier.trim().slice(0, 80)
+        : 'Delegated Administrator';
+
+    await firestore.collection(COLLECTIONS.admins).doc(id).set({
+      fullName: fullName.trim(),
+      email: normalizedEmail,
+      username: normalizedUsername,
+      credentialTier: tier,
+      passwordHash: hashPassword(password),
+      status: 'active',
+      permissions: safePermissions,
+      createdAt: nowIso,
+      createdBy: req.sessionCtx!.userId,
+    });
+
+    void createNotificationForUsers({
+      recipientIds: [id],
+      type: 'system',
+      title: 'Welcome to NuEra Admin Studio',
+      body: `Your administrator account has been created by ${req.sessionCtx!.fullName}.`,
+      linkTab: 'overview',
+      createdBy: req.sessionCtx!.userId,
+    }).catch(() => {});
+
+    res.status(201).json({
+      admin: {
+        id,
+        fullName: fullName.trim(),
+        email: normalizedEmail,
+        username: normalizedUsername,
+        credentialTier: tier,
+        status: 'active',
+        isOwner: false,
+        permissions: safePermissions,
+        createdAt: nowIso,
+      },
+    });
+  })
+);
+
+app.patch(
+  '/api/admin/admins/:adminId',
+  requireOwnerAdmin,
+  asyncHandler(async (req, res) => {
+    const { adminId } = req.params;
+    if (adminId === 'admin_1') {
+      res.status(400).json({ error: 'The main owner administrator account cannot be restricted here.' });
+      return;
+    }
+    const ref = firestore.collection(COLLECTIONS.admins).doc(adminId);
+    const snap = await ref.get();
+    if (!snap.exists) {
+      res.status(404).json({ error: 'Administrator account not found.' });
+      return;
+    }
+
+    const { fullName, credentialTier, permissions, status } = req.body ?? {};
+    const updates: Record<string, unknown> = {};
+    if (typeof fullName === 'string' && fullName.trim().length >= 2) {
+      updates.fullName = fullName.trim().slice(0, 100);
+    }
+    if (typeof credentialTier === 'string' && credentialTier.trim().length >= 2) {
+      updates.credentialTier = credentialTier.trim().slice(0, 80);
+    }
+    if (permissions && typeof permissions === 'object') {
+      updates.permissions = sanitizeAdminPermissions(permissions);
+    }
+    if (status === 'active' || status === 'suspended') {
+      updates.status = status;
+    }
+
+    await ref.update(updates);
+    if (updates.status === 'suspended') {
+      await deleteCollectionMatches(COLLECTIONS.sessions, 'userId', adminId);
+    }
+
+    void createNotificationForUsers({
+      recipientIds: [adminId],
+      type: 'system',
+      title: 'Administrator Account Updated',
+      body: 'Your account status or permissions were updated by the owner administrator.',
+      linkTab: 'overview',
+      createdBy: req.sessionCtx!.userId,
+    }).catch(() => {});
+
+    res.json({ ok: true });
+  })
+);
+
+app.post(
+  '/api/admin/admins/:adminId/reset-password',
+  requireOwnerAdmin,
+  asyncHandler(async (req, res) => {
+    const { adminId } = req.params;
+    const { newPassword } = req.body ?? {};
+    if (typeof newPassword !== 'string' || newPassword.length < 8 || newPassword.length > 128) {
+      res.status(400).json({ error: 'New password must be between 8 and 128 characters.' });
+      return;
+    }
+    const ref = firestore.collection(COLLECTIONS.admins).doc(adminId);
+    const snap = await ref.get();
+    if (!snap.exists) {
+      res.status(404).json({ error: 'Administrator account not found.' });
+      return;
+    }
+    await ref.update({ passwordHash: hashPassword(newPassword) });
+    await deleteCollectionMatches(COLLECTIONS.sessions, 'userId', adminId);
+    res.json({ ok: true });
+  })
+);
+
+app.delete(
+  '/api/admin/admins/:adminId',
+  requireOwnerAdmin,
+  asyncHandler(async (req, res) => {
+    const { adminId } = req.params;
+    if (adminId === 'admin_1') {
+      res.status(400).json({ error: 'Cannot delete the owner administrator.' });
+      return;
+    }
+    await firestore.collection(COLLECTIONS.admins).doc(adminId).delete();
+    await deleteCollectionMatches(COLLECTIONS.sessions, 'userId', adminId);
+    res.json({ ok: true });
+  })
+);
+
+// ==========================================
+// SERVER-SIDE PAGINATED USERS (MAX 10 / PAGE)
+// ==========================================
+
+app.get(
+  '/api/admin/users',
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const page = Math.max(1, Math.floor(Number(req.query.page) || 1));
+    const pageSize = Math.min(10, Math.max(1, Math.floor(Number(req.query.pageSize) || 10)));
+    const search = String(req.query.search || '').trim().toLowerCase();
+    const roleFilter = String(req.query.roleFilter || 'all'); // all | student | admin
+    const statusFilter = String(req.query.statusFilter || 'all'); // all | active | suspended
+    const gmailFilter = String(req.query.gmailFilter || 'all'); // all | missing | linked
+
+    const vaultKey = await getCredentialVaultKey();
+    const [studentsSnap, adminsSnap, unlocksSnap] = await Promise.all([
+      firestore.collection(COLLECTIONS.students).orderBy('createdAt', 'desc').get(),
+      firestore.collection(COLLECTIONS.admins).orderBy('createdAt', 'desc').get(),
+      firestore.collection(COLLECTIONS.studentModuleUnlocks).get(),
+    ]);
+
+    const unlockMap = new Map<string, string[]>();
+    for (const uDoc of unlocksSnap.docs) {
+      const u = uDoc.data() as { studentId: string; moduleId: string };
+      const arr = unlockMap.get(u.studentId) || [];
+      arr.push(u.moduleId);
+      unlockMap.set(u.studentId, arr);
+    }
+
+    const counts = {
+      totalStudents: studentsSnap.size,
+      activeStudents: 0,
+      suspendedStudents: 0,
+      missingGmail: 0,
+      totalAdmins: adminsSnap.size,
+    };
+
+    type CombinedUser = {
+      kind: 'student' | 'admin';
+      id: string;
+      fullName: string;
+      phone?: string;
+      username?: string;
+      email: string | null;
+      credentialTier: string;
+      status: 'active' | 'suspended';
+      createdAt: string;
+      assignedPassword?: string | null;
+      passwordUpdatedAt?: string | null;
+      unlockedModuleIds?: string[];
+      lockedPages?: StudentPageKey[];
+      isOwner?: boolean;
+      permissions?: AdminPermissions;
+    };
+
+    const allStudents: CombinedUser[] = [];
+    for (const docSnap of studentsSnap.docs) {
+      const s = docSnap.data() as {
+        fullName: string;
+        phone: string;
+        email?: string;
+        credentialTier: string;
+        passwordEncrypted?: string;
+        passwordUpdatedAt?: string;
+        status: 'active' | 'suspended';
+        createdAt: string;
+        lockedPages?: unknown;
+      };
+      if (s.status === 'active') counts.activeStudents += 1;
+      else counts.suspendedStudents += 1;
+      if (!s.email) counts.missingGmail += 1;
+
+      allStudents.push({
+        kind: 'student',
+        id: docSnap.id,
+        fullName: s.fullName,
+        phone: s.phone,
+        email: s.email || null,
+        credentialTier: s.credentialTier,
+        status: s.status,
+        createdAt: s.createdAt || '',
+        passwordEncrypted: undefined,
+        assignedPassword: s.passwordEncrypted ? decryptCredential(s.passwordEncrypted, vaultKey) : null,
+        passwordUpdatedAt: s.passwordUpdatedAt || null,
+        unlockedModuleIds: unlockMap.get(docSnap.id) || [],
+        lockedPages: sanitizeLockedPages(s.lockedPages),
+      } as CombinedUser);
+    }
+
+    const allAdmins: CombinedUser[] = adminsSnap.docs.map((docSnap) => {
+      const a = docSnap.data() as {
+        fullName: string;
+        email: string;
+        username?: string;
+        credentialTier?: string;
+        status: 'active' | 'suspended';
+        createdAt: string;
+        permissions?: AdminPermissions;
+      };
+      return {
+        kind: 'admin',
+        id: docSnap.id,
+        fullName: a.fullName,
+        username: a.username || a.email,
+        email: a.email,
+        credentialTier: a.credentialTier || 'Delegated Administrator',
+        status: a.status,
+        createdAt: a.createdAt || '',
+        isOwner: false,
+        permissions: sanitizeAdminPermissions(a.permissions),
+      };
+    });
+
+    let combined: CombinedUser[] = [];
+    if (roleFilter === 'student') combined = allStudents;
+    else if (roleFilter === 'admin') combined = allAdmins;
+    else combined = [...allAdmins, ...allStudents];
+
+    const filtered = combined.filter((u) => {
+      if (statusFilter === 'active' && u.status !== 'active') return false;
+      if (statusFilter === 'suspended' && u.status !== 'suspended') return false;
+      if (gmailFilter === 'missing') {
+        if (u.kind !== 'student' || u.email) return false;
+      }
+      if (gmailFilter === 'linked') {
+        if (!u.email) return false;
+      }
+      if (!search) return true;
+      return (
+        u.fullName.toLowerCase().includes(search) ||
+        (u.email || '').toLowerCase().includes(search) ||
+        (u.phone || '').toLowerCase().includes(search) ||
+        (u.username || '').toLowerCase().includes(search) ||
+        u.credentialTier.toLowerCase().includes(search)
+      );
+    });
+
+    const total = filtered.length;
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const safePage = Math.min(page, totalPages);
+    const startIdx = (safePage - 1) * pageSize;
+    const items = filtered.slice(startIdx, startIdx + pageSize);
+
+    res.json({
+      items,
+      pagination: {
+        page: safePage,
+        pageSize,
+        total,
+        totalPages,
+      },
+      counts,
+    });
+  })
+);
+
+// ==========================================
+// PER-STUDENT PAGE ACCESS LOCKS
+// ==========================================
+
+app.patch(
+  '/api/admin/students/:studentId/pages',
+  requirePermission('manageStudents'),
+  asyncHandler(async (req, res) => {
+    const { studentId } = req.params;
+    const studentRef = firestore.collection(COLLECTIONS.students).doc(studentId);
+    const snap = await studentRef.get();
+    if (!snap.exists) {
+      res.status(404).json({ error: 'Student not found.' });
+      return;
+    }
+
+    const lockedPages = sanitizeLockedPages(req.body?.lockedPages);
+    await studentRef.update({
+      lockedPages,
+      unlockVersion: Date.now(),
+    });
+
+    void createNotificationForUsers({
+      recipientIds: [studentId],
+      type: 'system',
+      title: 'Page Access Updated',
+      body:
+        lockedPages.length === 0
+          ? 'All academy pages are now unlocked for your account.'
+          : 'Your administrator updated which academy pages are visible to your account.',
+      linkTab: 'courses',
+      createdBy: req.sessionCtx!.userId,
+    }).catch(() => {});
+
+    res.json({ ok: true, lockedPages });
+  })
+);
+
+// ==========================================
+// NOTIFICATIONS (MAX 20 RECENT, 10 PER PAGE) & WEB PUSH
+// ==========================================
+
+app.get(
+  '/api/notifications',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const ctx = req.sessionCtx!;
+    const MAX_TOTAL = 20;
+    const limit = Math.min(10, Math.max(1, Math.floor(Number(req.query.limit) || 10)));
+    const offset = Math.min(MAX_TOTAL, Math.max(0, Math.floor(Number(req.query.offset) || 0)));
+
+    const snap = await firestore
+      .collection(COLLECTIONS.notifications)
+      .where('recipientId', '==', ctx.userId)
+      .limit(100)
+      .get();
+
+    const sortedAll = snap.docs
+      .map((d) => {
+        const data = d.data() as {
+          type: string;
+          title: string;
+          body: string;
+          linkTab?: string | null;
+          read?: boolean;
+          createdAt: string;
+        };
+        return {
+          id: d.id,
+          type: data.type || 'announcement',
+          title: data.title || 'Notification',
+          body: data.body || '',
+          linkTab: data.linkTab || null,
+          read: Boolean(data.read),
+          createdAt: data.createdAt || '',
+        };
+      })
+      .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+      .slice(0, MAX_TOTAL);
+
+    const unreadCount = sortedAll.filter((n) => !n.read).length;
+    const items = sortedAll.slice(offset, offset + limit);
+    const hasMore = offset + items.length < sortedAll.length && offset + items.length < MAX_TOTAL;
+
+    res.json({
+      notifications: items,
+      unreadCount,
+      totalAvailable: sortedAll.length,
+      hasMore,
+    });
+  })
+);
+
+app.get(
+  '/api/notifications/unread-count',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const ctx = req.sessionCtx!;
+    const snap = await firestore
+      .collection(COLLECTIONS.notifications)
+      .where('recipientId', '==', ctx.userId)
+      .limit(100)
+      .get();
+
+    const sortedTop20 = snap.docs
+      .map((d) => ({
+        read: Boolean((d.data() as { read?: boolean }).read),
+        createdAt: String((d.data() as { createdAt?: string }).createdAt || ''),
+      }))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, 20);
+
+    res.json({
+      unreadCount: sortedTop20.filter((n) => !n.read).length,
+    });
+  })
+);
+
+app.post(
+  '/api/notifications/read',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const ctx = req.sessionCtx!;
+    const { notificationId, markAll } = req.body ?? {};
+    if (markAll === true) {
+      const snap = await firestore
+        .collection(COLLECTIONS.notifications)
+        .where('recipientId', '==', ctx.userId)
+        .where('read', '==', false)
+        .limit(100)
+        .get();
+      if (!snap.empty) {
+        const batch = firestore.batch();
+        for (const docSnap of snap.docs) {
+          batch.update(docSnap.ref, { read: true });
+        }
+        await batch.commit();
+      }
+      res.json({ ok: true });
+      return;
+    }
+
+    if (typeof notificationId === 'string' && notificationId.trim()) {
+      const ref = firestore.collection(COLLECTIONS.notifications).doc(notificationId.trim());
+      const snap = await ref.get();
+      if (snap.exists && (snap.data() as { recipientId?: string }).recipientId === ctx.userId) {
+        await ref.update({ read: true });
+      }
+    }
+    res.json({ ok: true });
+  })
+);
+
+app.post(
+  '/api/admin/notifications/broadcast',
+  requirePermission('manageAnnouncements'),
+  asyncHandler(async (req, res) => {
+    const { title, body, type, target } = req.body ?? {};
+    if (
+      typeof title !== 'string' ||
+      typeof body !== 'string' ||
+      title.trim().length < 2 ||
+      body.trim().length < 4
+    ) {
+      res.status(400).json({ error: 'Title and message body are required.' });
+      return;
+    }
+
+    const safeType = ['offer', 'announcement', 'course'].includes(type) ? type : 'announcement';
+    const recipientIds: string[] = [];
+
+    if (target === 'admins') {
+      recipientIds.push(...(await getAllActiveAdminIds()));
+    } else if (target === 'all') {
+      const [sIds, aIds] = await Promise.all([getAllActiveStudentIds(), getAllActiveAdminIds()]);
+      recipientIds.push(...sIds, ...aIds);
+    } else {
+      recipientIds.push(...(await getAllActiveStudentIds()));
+    }
+
+    await createNotificationForUsers({
+      recipientIds,
+      type: safeType,
+      title: title.trim(),
+      body: body.trim(),
+      linkTab: safeType === 'course' ? 'courses' : undefined,
+      createdBy: req.sessionCtx!.userId,
+      sendPush: true,
+    });
+
+    res.status(201).json({ ok: true, sentCount: new Set(recipientIds).size });
+  })
+);
+
+app.get(
+  '/api/notifications/push-public-key',
+  requireAuth,
+  asyncHandler(async (_req, res) => {
+    const keys = await getVapidKeys();
+    res.json({ publicKey: keys.publicKey });
+  })
+);
+
+app.post(
+  '/api/notifications/push-subscribe',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const ctx = req.sessionCtx!;
+    const { subscription } = req.body ?? {};
+    if (!subscription || typeof subscription.endpoint !== 'string' || !subscription.endpoint.startsWith('https://')) {
+      res.status(400).json({ error: 'Valid push subscription endpoint is required.' });
+      return;
+    }
+
+    const subId = hashSubscriptionEndpoint(subscription.endpoint);
+    await firestore.collection(COLLECTIONS.pushSubscriptions).doc(subId).set({
+      userId: ctx.userId,
+      role: ctx.role,
+      subscription: {
+        endpoint: subscription.endpoint,
+        keys: subscription.keys || {},
+      },
+      updatedAt: new Date().toISOString(),
+    });
+
+    res.json({ ok: true });
+  })
+);
+
+app.delete(
+  '/api/notifications/push-subscribe',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const ctx = req.sessionCtx!;
+    const endpoint = typeof req.body?.endpoint === 'string' ? req.body.endpoint : '';
+    if (endpoint) {
+      const subId = hashSubscriptionEndpoint(endpoint);
+      const ref = firestore.collection(COLLECTIONS.pushSubscriptions).doc(subId);
+      const snap = await ref.get();
+      if (snap.exists && (snap.data() as { userId?: string }).userId === ctx.userId) {
+        await ref.delete();
+      }
+    }
+    res.json({ ok: true });
+  })
+);
+
+// ==========================================
+// PRIVATE SUPPORT CHAT (STUDENT <-> ADMINS ONLY)
+// ==========================================
+
+app.get(
+  '/api/chat/unread-count',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const ctx = req.sessionCtx!;
+    if (ctx.role === 'admin') {
+      const snap = await firestore.collection(COLLECTIONS.chatThreads).limit(200).get();
+      const total = snap.docs.reduce(
+        (sum, d) => sum + (Number((d.data() as { unreadForAdmin?: number }).unreadForAdmin) || 0),
+        0
+      );
+      res.json({ unreadCount: total });
+      return;
+    }
+
+    const threadSnap = await firestore.collection(COLLECTIONS.chatThreads).doc(ctx.userId).get();
+    const unread = threadSnap.exists
+      ? Number((threadSnap.data() as { unreadForStudent?: number }).unreadForStudent) || 0
+      : 0;
+    res.json({ unreadCount: unread });
+  })
+);
+
+app.get(
+  '/api/chat/threads',
+  requireAdmin,
+  asyncHandler(async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const snap = await firestore.collection(COLLECTIONS.chatThreads).limit(200).get();
+    const threads = snap.docs
+      .map((d) => {
+        const data = d.data() as Record<string, any>;
+        return {
+          id: d.id,
+          studentId: data.studentId || d.id,
+          studentName: data.studentName || 'Student',
+          studentPhone: data.studentPhone || '',
+          studentTier: data.studentTier || '',
+          lastMessage: data.lastMessage || '',
+          lastSenderRole: data.lastSenderRole || 'student',
+          lastMessageAt: data.lastMessageAt || '',
+          unreadForAdmin: Number(data.unreadForAdmin) || 0,
+          unreadForStudent: Number(data.unreadForStudent) || 0,
+        };
+      })
+      .sort((a, b) => String(b.lastMessageAt).localeCompare(String(a.lastMessageAt)));
+
+    res.json({ threads });
+  })
+);
+
+app.get(
+  '/api/chat/messages',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const ctx = req.sessionCtx!;
+    const targetStudentId =
+      ctx.role === 'admin' ? String(req.query.studentId || '').trim() : ctx.userId;
+
+    if (!targetStudentId) {
+      res.json({ messages: [] });
+      return;
+    }
+
+    // Enforce strict isolation: students may only ever read their own thread
+    if (ctx.role === 'student' && targetStudentId !== ctx.userId) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+
+    const messagesSnap = await firestore
+      .collection(COLLECTIONS.chatMessages)
+      .where('threadId', '==', targetStudentId)
+      .limit(120)
+      .get();
+
+    const messages = messagesSnap.docs
+      .map((d) => {
+        const m = d.data() as Record<string, any>;
+        return {
+          id: d.id,
+          threadId: m.threadId,
+          senderId: m.senderId,
+          senderRole: m.senderRole,
+          senderName: m.senderName,
+          body: m.body,
+          createdAt: m.createdAt || '',
+        };
+      })
+      .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+
+    // Clear unread counter for the reader
+    const threadRef = firestore.collection(COLLECTIONS.chatThreads).doc(targetStudentId);
+    const threadSnap = await threadRef.get();
+    if (threadSnap.exists) {
+      if (ctx.role === 'admin' && Number(threadSnap.data()?.unreadForAdmin) > 0) {
+        await threadRef.update({ unreadForAdmin: 0 });
+      } else if (ctx.role === 'student' && Number(threadSnap.data()?.unreadForStudent) > 0) {
+        await threadRef.update({ unreadForStudent: 0 });
+      }
+    }
+
+    res.json({ messages });
+  })
+);
+
+app.post(
+  '/api/chat/messages',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const ctx = req.sessionCtx!;
+    const rawBody = req.body?.body;
+    if (typeof rawBody !== 'string' || !rawBody.trim()) {
+      res.status(400).json({ error: 'Message text cannot be empty.' });
+      return;
+    }
+    const cleanBody = rawBody.trim().slice(0, 1500);
+    const nowIso = new Date().toISOString();
+
+    const targetStudentId =
+      ctx.role === 'admin' ? String(req.body?.studentId || '').trim() : ctx.userId;
+
+    if (!targetStudentId) {
+      res.status(400).json({ error: 'Recipient student is required.' });
+      return;
+    }
+
+    const studentSnap = await firestore.collection(COLLECTIONS.students).doc(targetStudentId).get();
+    if (!studentSnap.exists) {
+      res.status(404).json({ error: 'Student account not found.' });
+      return;
+    }
+    const studentData = studentSnap.data() as {
+      fullName: string;
+      phone: string;
+      credentialTier?: string;
+    };
+
+    const threadRef = firestore.collection(COLLECTIONS.chatThreads).doc(targetStudentId);
+    const existingThread = await threadRef.get();
+    const prevAdminUnread = existingThread.exists
+      ? Number(existingThread.data()?.unreadForAdmin) || 0
+      : 0;
+    const prevStudentUnread = existingThread.exists
+      ? Number(existingThread.data()?.unreadForStudent) || 0
+      : 0;
+
+    const msgId = `msg_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
+    const messageDoc = {
+      threadId: targetStudentId,
+      senderId: ctx.userId,
+      senderRole: ctx.role,
+      senderName: ctx.fullName,
+      body: cleanBody,
+      createdAt: nowIso,
+    };
+
+    const batch = firestore.batch();
+    batch.set(firestore.collection(COLLECTIONS.chatMessages).doc(msgId), messageDoc);
+    batch.set(
+      threadRef,
+      {
+        studentId: targetStudentId,
+        studentName: studentData.fullName,
+        studentPhone: studentData.phone,
+        studentTier: studentData.credentialTier || '',
+        lastMessage: cleanBody.slice(0, 160),
+        lastSenderRole: ctx.role,
+        lastMessageAt: nowIso,
+        unreadForAdmin: ctx.role === 'student' ? prevAdminUnread + 1 : 0,
+        unreadForStudent: ctx.role === 'admin' ? prevStudentUnread + 1 : 0,
+      },
+      { merge: true }
+    );
+    await batch.commit();
+
+    // Send notification + push notification
+    if (ctx.role === 'student') {
+      void getAllActiveAdminIds()
+        .then((adminIds) =>
+          createNotificationForUsers({
+            recipientIds: adminIds,
+            type: 'chat',
+            title: `Message from ${studentData.fullName}`,
+            body: cleanBody.slice(0, 140),
+            linkTab: 'chat',
+            createdBy: ctx.userId,
+          })
+        )
+        .catch(() => {});
+    } else {
+      void createNotificationForUsers({
+        recipientIds: [targetStudentId],
+        type: 'chat',
+        title: `Reply from NuEra Admin (${ctx.fullName})`,
+        body: cleanBody.slice(0, 140),
+        linkTab: 'chat',
+        createdBy: ctx.userId,
+      }).catch(() => {});
+    }
+
+    res.status(201).json({
+      message: { id: msgId, ...messageDoc },
+    });
   })
 );
 

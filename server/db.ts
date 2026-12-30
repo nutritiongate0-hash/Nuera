@@ -203,7 +203,27 @@ export const COLLECTIONS = {
   certificates: 'certificates',
   forumPosts: 'forum_posts',
   forumReplies: 'forum_replies',
+  notifications: 'notifications',
+  pushSubscriptions: 'push_subscriptions',
+  chatThreads: 'chat_threads',
+  chatMessages: 'chat_messages',
 } as const;
+
+export interface AdminPermissions {
+  manageCourses: boolean;
+  manageStudents: boolean;
+  manageAnnouncements: boolean;
+  manageForum: boolean;
+  viewChat: boolean;
+}
+
+export const ALL_ADMIN_PERMISSIONS: AdminPermissions = {
+  manageCourses: true,
+  manageStudents: true,
+  manageAnnouncements: true,
+  manageForum: true,
+  viewChat: true,
+};
 
 export interface CertificateConfig {
   title: string;

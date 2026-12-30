@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import { ApiError, apiRequest } from '../lib/api';
 import { useLanguage } from '../lib/i18n';
-import type { AuthUser, CertificateRecord, Course, CourseModule, CourseQuiz } from '../types';
+import type { AuthUser, CertificateRecord, Course, CourseModule, CourseQuiz, StudentPageKey } from '../types';
 import { CertificateRenderer } from './CertificateRenderer';
 import { CommunityForum } from './CommunityForum';
 import { ProtectedVideoPlayer } from './ProtectedVideoPlayer';
@@ -28,7 +28,10 @@ import { StudentProfile } from './StudentProfile';
 interface StudentDashboardProps {
   user: AuthUser;
   activeTab: 'courses' | 'certifications' | 'forum' | 'profile';
+  lockedPages?: StudentPageKey[];
+  onLockedPagesChange?: (pages: StudentPageKey[]) => void;
   onOpenCertifications?: () => void;
+  onOpenChat?: () => void;
   onSessionExpired?: () => void;
 }
 
@@ -43,7 +46,10 @@ type SyllabusStep =
 export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   user,
   activeTab,
+  lockedPages = [],
+  onLockedPagesChange,
   onOpenCertifications,
+  onOpenChat,
   onSessionExpired,
 }) => {
   const { t, translateTrack, translateTier } = useLanguage();
@@ -136,9 +142,13 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         const res = await apiRequest<{
           courses: Course[];
           certificates: CertificateRecord[];
+          lockedPages?: StudentPageKey[];
           syncVersions?: { unlockVersion: number; curriculumVersion: number };
         }>('/api/student/dashboard');
 
+        if (Array.isArray(res.lockedPages)) {
+          onLockedPagesChange?.(res.lockedPages);
+        }
         if (res.syncVersions) {
           syncVersionsRef.current = res.syncVersions;
         }
@@ -220,9 +230,13 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         const status = await apiRequest<{
           unlockVersion: number;
           curriculumVersion: number;
+          lockedPages?: StudentPageKey[];
           status: string;
         }>('/api/student/sync-status');
 
+        if (Array.isArray(status.lockedPages)) {
+          onLockedPagesChange?.(status.lockedPages);
+        }
         if (
           status.unlockVersion !== syncVersionsRef.current.unlockVersion ||
           status.curriculumVersion !== syncVersionsRef.current.curriculumVersion
@@ -408,17 +422,49 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
     });
   }, [courses, courseSearch, courseFilter, translateTrack]);
 
+  const isPageLocked = lockedPages.includes(activeTab);
+  const pageDisplayName =
+    activeTab === 'courses'
+      ? t.navCourses
+      : activeTab === 'certifications'
+      ? t.navCertifications
+      : activeTab === 'forum'
+      ? t.navPeerForum
+      : t.navProfile;
+
   if (loading) {
     return <div className="py-16 text-center text-sm text-slate-500">{t.loadingWorkspace}</div>;
   }
 
   return (
     <div className="space-y-6">
+      {isPageLocked && (
+        <div className="rounded-2xl border border-rose-200 dark:border-rose-900/70 nuera-glass p-8 sm:p-14 text-center space-y-4">
+          <div className="w-14 h-14 rounded-2xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 flex items-center justify-center mx-auto">
+            <Lock className="w-7 h-7 text-rose-600 dark:text-rose-400" />
+          </div>
+          <h2 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white">
+            {t.lockedPageBannerTitle(pageDisplayName)}
+          </h2>
+          <p className="text-sm text-slate-600 dark:text-slate-300 max-w-md mx-auto">
+            {t.lockedPageBannerDesc}
+          </p>
+          {onOpenChat && (
+            <button
+              type="button"
+              onClick={onOpenChat}
+              className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#081C54] dark:bg-teal-600 px-5 py-2.5 text-xs font-semibold text-white hover:opacity-95 cursor-pointer"
+            >
+              <span>{t.openSupportChatBtn}</span>
+            </button>
+          )}
+        </div>
+      )}
       {unlockNotice && (
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-20 md:bottom-6 end-4 sm:end-6 z-50 max-w-sm rounded-xl border border-emerald-200 dark:border-emerald-700/70 bg-white/95 dark:bg-slate-900/95 shadow-lg backdrop-blur-md px-4 py-3 flex items-start gap-3"
+          className="fixed bottom-36 md:bottom-24 end-4 sm:end-6 z-40 max-w-sm rounded-xl border border-emerald-200 dark:border-emerald-700/70 bg-white/95 dark:bg-slate-900/95 shadow-lg backdrop-blur-md px-4 py-3 flex items-start gap-3"
         >
           <Unlock className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
           <div className="min-w-0 flex-1">
@@ -435,7 +481,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
           </button>
         </div>
       )}
-      {activeTab === 'courses' && !enteredCourse && (
+      {!isPageLocked && activeTab === 'courses' && !enteredCourse && (
         <>
           {/* Welcome & Resume Learning Banner */}
           <div className="rounded-2xl border nuera-glass p-5 sm:p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-5">
@@ -660,7 +706,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         </>
       )}
 
-      {activeTab === 'courses' && enteredCourse && (
+      {!isPageLocked && activeTab === 'courses' && enteredCourse && (
         <div className="space-y-5">
           {/* Focused Classroom Header Bar */}
           <div className="rounded-2xl border nuera-glass p-4 sm:p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
@@ -1193,7 +1239,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         </div>
       )}
 
-      {activeTab === 'certifications' && (
+      {!isPageLocked && activeTab === 'certifications' && (
         <div className="space-y-6">
           <div className="rounded-2xl border nuera-glass p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div>
@@ -1244,9 +1290,9 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         </div>
       )}
 
-      {activeTab === 'forum' && <CommunityForum user={user} />}
+      {!isPageLocked && activeTab === 'forum' && <CommunityForum user={user} />}
 
-      {activeTab === 'profile' && (
+      {!isPageLocked && activeTab === 'profile' && (
         <StudentProfile
           user={user}
           courses={courses}

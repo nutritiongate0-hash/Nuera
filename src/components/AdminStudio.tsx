@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   Copy,
   Eye,
+  EyeOff,
   FileText,
   Film,
   FolderOpen,
@@ -195,6 +196,7 @@ export const AdminStudio: React.FC<AdminStudioProps> = ({ user, activeTab, onNav
   const [adminFullName, setAdminFullName] = useState(user.fullName || 'Platform Administrator');
   const [adminEmail, setAdminEmail] = useState(user.username || 'nutritiongate0@gmail.com');
   const [adminPassword, setAdminPassword] = useState('');
+  const [showAdminPassword, setShowAdminPassword] = useState(false);
   const [hasSavedAdminPassword, setHasSavedAdminPassword] = useState(false);
   const [savingAdminAccount, setSavingAdminAccount] = useState(false);
 
@@ -924,16 +926,26 @@ export const AdminStudio: React.FC<AdminStudioProps> = ({ user, activeTab, onNav
                   <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     {hasSavedAdminPassword ? t.newPasswordField : t.setPasswordField}
                   </label>
-                  <input
-                    type="password"
-                    dir="ltr"
-                    value={adminPassword}
-                    onChange={(e) => setAdminPassword(e.target.value)}
-                    minLength={8}
-                    placeholder={t.enterPassPlaceholder}
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 min-h-[42px] text-base sm:text-xs text-slate-900 dark:text-white"
-                    required
-                  />
+                  <div className="relative">
+                    <input
+                      type={showAdminPassword ? 'text' : 'password'}
+                      dir="ltr"
+                      value={adminPassword}
+                      onChange={(e) => setAdminPassword(e.target.value)}
+                      minLength={8}
+                      placeholder={t.enterPassPlaceholder}
+                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 ps-3 pe-10 py-2 min-h-[42px] text-base sm:text-xs text-slate-900 dark:text-white"
+                      required
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowAdminPassword((prev) => !prev)}
+                      aria-label={showAdminPassword ? 'Hide password' : 'Show password'}
+                      className="absolute end-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 p-1 cursor-pointer"
+                    >
+                      {showAdminPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
                 </div>
               </div>
               <div className="flex justify-end">

@@ -12,7 +12,21 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png'],
+        includeAssets: [
+          'favicon.ico',
+          'favicon-16x16.png',
+          'favicon-32x32.png',
+          'icon.svg',
+          'apple-touch-icon.png',
+          'pwa-192x192.png',
+          'pwa-512x512.png',
+          'pwa-maskable-512x512.png',
+          'nuera-logo.png',
+          'nuera-logo-dark-bg.png',
+          'nuera-mark.png',
+          'nuera-mark-light.png',
+          'og-image.png',
+        ],
         manifest: {
           id: '/',
           name: 'NuEra Clinical Nutrition Academy',
@@ -20,7 +34,7 @@ export default defineConfig(() => {
           description:
             'Evidence-based nutrition education, clinical certification tracking, and secure learning for dietitians and nutritionists.',
           theme_color: '#081C54',
-          background_color: '#F8FAFC',
+          background_color: '#FFFFFF',
           display: 'standalone',
           start_url: '/',
           scope: '/',

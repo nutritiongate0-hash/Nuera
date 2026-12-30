@@ -331,16 +331,23 @@ app.post(
 
       let authenticated = false;
       const normalizedInput = username.trim().toLowerCase();
+      const storedEmail = typeof adminRow?.email === 'string' ? adminRow.email.trim().toLowerCase() : '';
+      const storedUsername = typeof adminRow?.username === 'string' ? adminRow.username.trim().toLowerCase() : '';
       if (adminRow) {
         const matchesIdentity =
-          adminRow.email.toLowerCase() === normalizedInput || adminRow.username.toLowerCase() === normalizedInput;
-        if (matchesIdentity && verifyPassword(password, adminRow.passwordHash)) {
+          (Boolean(storedEmail) && storedEmail === normalizedInput) ||
+          (Boolean(storedUsername) && storedUsername === normalizedInput) ||
+          normalizedInput === 'admin';
+        if (matchesIdentity && typeof adminRow.passwordHash === 'string' && verifyPassword(password, adminRow.passwordHash)) {
           authenticated = true;
         }
       }
       if (!authenticated && envPasscode) {
         const matchesIdentity = adminRow
-          ? adminRow.email.toLowerCase() === normalizedInput || adminRow.username.toLowerCase() === normalizedInput
+          ? (Boolean(storedEmail) && storedEmail === normalizedInput) ||
+            (Boolean(storedUsername) && storedUsername === normalizedInput) ||
+            normalizedInput === 'admin' ||
+            normalizedInput === ACADEMY_OWNER_EMAIL
           : normalizedInput === 'admin' || normalizedInput === ACADEMY_OWNER_EMAIL;
         const a = Buffer.from(password);
         const b = Buffer.from(envPasscode);
